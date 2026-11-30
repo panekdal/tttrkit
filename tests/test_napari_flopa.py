@@ -66,7 +66,7 @@ def test_napari_flopa_pipeline(ptu):
         rec = ImageReconstructor(
             cfg,
             outputs=["photon_count"],
-            tcspc_channels=tcspc,
+            sync_periods=tcspc * reader.header.sync_rate * reader.header.tcspc_resolution,
             sync_rate=reader.header.sync_rate,
             tcspc_resolution=reader.header.tcspc_resolution,
         )

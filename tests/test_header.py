@@ -9,7 +9,7 @@ import pytest
 from tttrkit.ptuio.decoder import DTIME_CHANNELS, T3_WRAPAROUND, TTTRType, event_dtype
 from tttrkit.ptuio.file import Header, TagTypes
 from tttrkit.ptuio.reader import TTTRReader
-from tttrkit.ptuio.reconstructor import TraceReconstructor, estimate_tcspc_channels
+from tttrkit.ptuio.reconstructor import TraceReconstructor
 from tttrkit.ptuio.diagnostics import photons_per_sync_period
 
 T3_TAGS = {
@@ -67,13 +67,6 @@ def test_reader_refuses_records_it_cannot_decode(tmp_path, tag, value, match):
 def test_wraparound_tag_is_optional_and_checked(tmp_path):
     tags = {**T3_TAGS, "TTResultFormat_WrapAround": (TagTypes.tyInt8, T3_WRAPAROUND)}
     TTTRReader(write_ptu(tmp_path / "wrap.ptu", tags))
-
-
-def test_estimate_tcspc_channels():
-    # 80 MHz at 32 ps: 391 channels per period
-    assert estimate_tcspc_channels(80e6, 32e-12, buffer=10) == 401
-    # capped at what a 15-bit dtime can address
-    assert estimate_tcspc_channels(1e6, 1e-12) == DTIME_CHANNELS
 
 
 class _FakeReader:

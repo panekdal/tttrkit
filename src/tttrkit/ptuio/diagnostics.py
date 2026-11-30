@@ -553,7 +553,7 @@ def photons_per_sync_period(
     all photons are in period 0 (decay tails and glitches add a few later
     ones). Photons spread about evenly over the first d periods mean a sync
     divider d whose periods the hardware did not fold; to keep them, set
-    tcspc_channels = estimate_tcspc_channels(sync_rate / d, ...).
+    sync_periods of ImageReconstructor to d (plus a margin).
 
     Args:
         reader: The file; read from the start of the data.

@@ -57,27 +57,6 @@ MARKER_ROLES = ("frame_start_marker", "line_start_marker", "line_stop_marker")
 PHOTON_DISCARD_WARN_FRACTION = 1e-3  # of photons inside line windows
 MARKER_DISCARD_WARN_FRACTION = 1e-2  # of all marker events
 
-# Spare channels after one sync period in the default tcspc_channels
-TCSPC_BUFFER_CHANNELS = 10
-
-
-def estimate_tcspc_channels(
-    sync_rate: float, tcspc_resolution: float, buffer: int = TCSPC_BUFFER_CHANNELS
-) -> int:
-    """TCSPC channels covering one sync period, plus ``buffer`` spare ones.
-
-    The default ``tcspc_channels`` of ImageReconstructor.
-
-    Args:
-        sync_rate: Hz, e.g. ``reader.header.sync_rate``.
-        tcspc_resolution: Seconds per channel, e.g.
-            ``reader.header.tcspc_resolution``.
-        buffer: Spare channels; photons beyond the last channel are
-            discarded (with a DataQualityWarning from ImageReconstructor).
-    """
-    channels = int(np.ceil(1 / tcspc_resolution / sync_rate)) + buffer
-    return min(channels, DTIME_CHANNELS)
-
 
 def _build_line_windows(
     line_start_nsyncs: NDArray[np.uint64],
@@ -146,7 +125,7 @@ class ImageReconstructor:
         tcspc_resolution: float,
         roi_mask: np.ndarray | None = None,
         outputs: Sequence[str] | None = None,
-        tcspc_channels: int | None = None,
+        sync_periods: float = 1.05,
     ):
         """
         Initialize an image reconstructor.
@@ -175,14 +154,16 @@ class ImageReconstructor:
                 - "tcspc_histogram"
                 If None, all outputs are computed.
 
-            tcspc_channels (int, optional): Number of raw dtime channels
-                kept; the histogram has tcspc_channels bins. Photons with
-                dtime >= tcspc_channels are discarded (with a
+            sync_periods (float): Sync periods covered by the TCSPC
+                channels kept: tcspc_channels = ceil(sync_periods / (sync_rate
+                * tcspc_resolution)), at most 2**15 (dtime has 15-bit
+                resolution); the histogram has tcspc_channels bins. Photons
+                with dtime >= tcspc_channels are discarded (with a
                 DataQualityWarning if many; photons_per_sync_period shows
-                where their dtimes lie). None (default): one
-                sync period plus a few spare channels, see
-                estimate_tcspc_channels. At most 2**15, since dtime has
-                15-bit resolution; 2**15 keeps every photon.
+                where their dtimes lie). The default 1.05 keeps photons
+                slightly past one period, as some setups record. Use d (plus
+                the margin) for a sync divider d the hardware did not fold;
+                a large value keeps every photon.
         """
 
         if not isinstance(config, ScanConfig):
@@ -206,13 +187,11 @@ class ImageReconstructor:
             raise ValueError(
                 "sync_rate and tcspc_resolution must be positive"
             )
-        if tcspc_channels is None:
-            tcspc_channels = estimate_tcspc_channels(sync_rate, tcspc_resolution)
-        if not 0 < tcspc_channels <= DTIME_CHANNELS:
-            raise ValueError(
-                f"tcspc_channels must be in 1..{DTIME_CHANNELS} "
-                f"(dtime has 15-bit resolution), got {tcspc_channels}"
-            )
+        if sync_periods <= 0:
+            raise ValueError(f"sync_periods must be positive, got {sync_periods}")
+        # Rounded first, so that float noise cannot add a channel
+        channels = np.ceil(round(sync_periods / (sync_rate * tcspc_resolution), 6))
+        tcspc_channels = min(int(channels), DTIME_CHANNELS)
         # A copy: the output arrays and the frame sync state are built for
         # this config, so later changes to the caller's config must not
         # reach a running reconstruction. Reconstruct again for a new one.
@@ -242,6 +221,7 @@ class ImageReconstructor:
         self.requested_outputs = set(outputs)
         self._resolve_dependencies()
 
+        self.sync_periods = sync_periods
         self.tcspc_channels = tcspc_channels
         # Raw dtime channel width, also the width of a histogram bin
         self.tcspc_resolution = tcspc_resolution
@@ -575,7 +555,7 @@ class ImageReconstructor:
             warnings.warn(
                 f"{tcspc} of {in_lines} photons ({tcspc / in_lines:.2%}) have "
                 f"a TCSPC channel >= tcspc_channels={self.tcspc_channels} and "
-                f"were discarded; tcspc_channels is likely too small. "
+                f"were discarded (sync_periods={self.sync_periods}). "
                 f"tttrkit.ptuio.photons_per_sync_period(reader) shows where "
                 f"the TCSPC channels of the photons lie.",
                 DataQualityWarning,

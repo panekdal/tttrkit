@@ -34,7 +34,6 @@ from .reconstructor import (
     ImageReconstructor,
     SegmentReconstructor,
     TraceReconstructor,
-    estimate_tcspc_channels,
 )
 from .workflow import (
     estimate_bidirectional_prealign,
@@ -57,7 +56,6 @@ __all__ = [
     "analyze_markers",
     "estimate_bidirectional_prealign",
     "estimate_bidirectional_shift",
-    "estimate_tcspc_channels",
     "photons_per_sync_period",
     "prescan_events",
     "prescan_first_frame",

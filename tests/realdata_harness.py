@@ -249,13 +249,19 @@ def reconstruct(path: Path, config: dict, recon_kwargs: dict, chunk_size: int) -
     # The histogram is binned to about 512 bins to keep the fingerprints
     # small. tcspc_channels is rounded up to a multiple of the bin factor, so
     # that the binned histogram covers whole bins.
-    channels = rk.get("tcspc_channels", DTIME_CHANNELS)
+    # Cases give the channel count (tcspc_channels), passed to the
+    # reconstructor as the sync periods it covers.
+    channels = rk.pop("tcspc_channels", DTIME_CHANNELS)
     bin_factor = max(1, channels // 512)
     binned_channels = -(-channels // bin_factor) * bin_factor
-    rk["tcspc_channels"] = min(binned_channels, DTIME_CHANNELS)
     cfg = ScanConfig(**config)
 
     reader = _open(path)
+    rk["sync_periods"] = (
+        min(binned_channels, DTIME_CHANNELS)
+        * reader.header.sync_rate
+        * reader.header.tcspc_resolution
+    )
     out = io.StringIO()
     with warnings.catch_warnings(record=True) as caught, contextlib.redirect_stdout(out):
         warnings.simplefilter("always")
@@ -266,6 +272,7 @@ def reconstruct(path: Path, config: dict, recon_kwargs: dict, chunk_size: int) -
             tcspc_resolution=reader.header.tcspc_resolution,
             **rk,
         )
+        assert rec.tcspc_channels == min(binned_channels, DTIME_CHANNELS)
         for events in reader.iter_events(chunk_size):
             rec.update(events)
         ds = rec.finalize()

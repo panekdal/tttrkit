@@ -38,7 +38,7 @@ def reconstruct_image(
     *,
     roi_mask: np.ndarray | None = None,
     outputs: Sequence[str] | None = None,
-    tcspc_channels: int | None = None,
+    sync_periods: float = 1.05,
     chunk_size: int = 1_000_000,
 ) -> xr.Dataset:
     """Reconstruct the image of a whole file.
@@ -52,7 +52,7 @@ def reconstruct_image(
         reader: The file; read from the start of the data.
         config: The ScanConfig. With ``line_duration`` None, it is estimated
             from the first frame.
-        roi_mask, outputs, tcspc_channels: As for ImageReconstructor.
+        roi_mask, outputs, sync_periods: As for ImageReconstructor.
         chunk_size: Records per read.
 
     Returns:
@@ -67,7 +67,7 @@ def reconstruct_image(
         tcspc_resolution=reader.header.tcspc_resolution,
         roi_mask=roi_mask,
         outputs=outputs,
-        tcspc_channels=tcspc_channels,
+        sync_periods=sync_periods,
     )
     for events in reader.iter_events(chunk_size):
         rec.update(events)

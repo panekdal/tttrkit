@@ -80,7 +80,7 @@ def reconstruct(events, chunk=None, **cfg):
         warnings.simplefilter("always")
         prescan_events(chunks, config)
         rec = ImageReconstructor(
-            config, outputs=["mean_arrival_time"], tcspc_channels=1024,
+            config, outputs=["mean_arrival_time"],
             **ACQUISITION,
         )
         for c in chunks:
