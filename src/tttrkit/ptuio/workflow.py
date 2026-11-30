@@ -3,18 +3,15 @@
 - :func:`reconstruct_image`: the usual workflow in one call.
 - :func:`prescan_first_frame`: check a ScanConfig against the first frame
   and fill in its line duration (needed before ImageReconstructor).
-- :func:`analyze_markers`: marker counts of the whole file, for data that
-  does not reconstruct as expected.
-- :func:`estimate_tcspc_channels`, :func:`estimate_bidirectional_prealign`,
+- :func:`estimate_bidirectional_prealign`,
   :func:`estimate_bidirectional_shift`: acquisition parameters estimated
   from the data.
 
 The per-chunk building blocks they use are in :mod:`.reconstructor`
-(events in, images out) and :mod:`.diagnostics` (marker arrays in, checks
-out).
+(events in, images out) and :mod:`.diagnostics` (checks of the data, also
+the whole-file checks for data that does not reconstruct as expected).
 """
 
-from collections import Counter
 from collections.abc import Iterable, Sequence
 import copy
 import warnings
@@ -24,20 +21,9 @@ import xarray as xr
 from scipy.optimize import curve_fit
 from scipy.signal import correlate
 
-from .config import (
-    DEFAULT_FRAME_START_MARKER_CHANNEL,
-    DEFAULT_LINE_START_MARKER_CHANNEL,
-    DEFAULT_LINE_STOP_MARKER_CHANNEL,
-    ScanConfig,
-    ScanConfigWarning,
-)
-from .decoder import DTIME_CHANNELS, event_dtype, marker_events, resolve_markers
-from .diagnostics import (
-    FirstFrameScan,
-    analyze_stop_marker_timing,
-    count_marker_values,
-    scan_first_frame,
-)
+from .config import ScanConfig, ScanConfigWarning
+from .decoder import event_dtype, resolve_markers
+from .diagnostics import FirstFrameScan, analyze_stop_marker_timing, scan_first_frame
 from .reader import TTTRReader
 from .reconstructor import ImageReconstructor, SegmentReconstructor
 
@@ -52,7 +38,7 @@ def reconstruct_image(
     *,
     roi_mask: np.ndarray | None = None,
     outputs: Sequence[str] | None = None,
-    tcspc_channels: int = DTIME_CHANNELS,
+    tcspc_channels: int | None = None,
     chunk_size: int = 1_000_000,
 ) -> xr.Dataset:
     """Reconstruct the image of a whole file.
@@ -154,111 +140,8 @@ def _report(scan: FirstFrameScan, warn: bool) -> FirstFrameScan:
 
 
 # ----------------------------------------------------------------------
-# Marker counts
-# ----------------------------------------------------------------------
-
-def analyze_markers(
-        reader: TTTRReader,
-        max_accumulations: int = 64,
-        verbose = True,
-        *,
-        frame_start_marker_channel: int = DEFAULT_FRAME_START_MARKER_CHANNEL,
-        line_start_marker_channel: int = DEFAULT_LINE_START_MARKER_CHANNEL,
-        line_stop_marker_channel: int = DEFAULT_LINE_STOP_MARKER_CHANNEL,
-) -> dict:
-    """Count the markers of the whole file, per raw marker value and per
-    role (with the given marker channels), and list the (lines,
-    accumulations) pairs matching the line starts per frame marker."""
-    start_marker_count: int = 0
-    stop_marker_count: int = 0
-    frame_marker_count: int = 0
-    marker_distribution = Counter()
-
-    for events in reader.iter_events():
-        raw_markers = marker_events(events)
-        marker_distribution.update(count_marker_values(raw_markers))
-        frame_markers, start_markers, stop_markers = resolve_markers(
-            events,
-            frame_start_marker_channel,
-            line_start_marker_channel,
-            line_stop_marker_channel,
-        )
-        start_marker_count += len(start_markers)
-        stop_marker_count += len(stop_markers)
-        frame_marker_count += len(frame_markers)
-
-    marker_distribution = dict(marker_distribution)
-    frames = max(1, frame_marker_count) # suppose at least one frame, if it is image, even when there are no markers
-    lines_per_frame = start_marker_count // frames
-
-    suggestion_pairs = []
-    for i in range(1, max_accumulations + 1):
-        if lines_per_frame % i == 0:
-            lines = lines_per_frame // i
-            if 64 <= lines <= 4096:
-                suggestion_pairs.append((lines, i))
-
-
-    result = {
-        "line_start_count": start_marker_count,
-        "line_stop_count": stop_marker_count,
-        "frame_count": frame_marker_count,
-        "raw_marker_distribution": marker_distribution,
-        "suggested_combinations": suggestion_pairs,
-    }
-
-    if verbose: print(_format_marker_suggestions(result))
-    return result
-
-def _format_marker_suggestions(analysis_results: dict) -> str:
-    lines = []
-    lines.append("\n=== ALL MARKER EVENTS ===")
-    lines.append(f"{'  Channel':<12}{'Events detected':<12}")
-    lines.append("-" * 34)
-
-    for k, v in analysis_results["raw_marker_distribution"].items():
-        lines.append(f"  {k:<12}{v:<12}")
-
-    lines.append("\n=== RESOLVED MARKERS ===")
-    lines.append(
-        f"{'  Frame starts:':<15} {analysis_results['frame_count']:<2}"
-    )
-    lines.append(
-        f"{'  Line starts:':<15} {analysis_results['line_start_count']:<2}"
-    )
-    lines.append(
-        f"{'  Line stops:':<15} {analysis_results['line_stop_count']:<2}"
-    )
-
-    lines.append("\n=== POSSIBLE COMBINATIONS ===")
-    lines.append(f"{'  Lines':<12}{'Accumulations':<12}")
-    lines.append("-" * 34)
-
-    for k, v in analysis_results["suggested_combinations"]:
-        lines.append(f"  {k:<12}{v:<12}")
-
-    return "\n".join(lines)
-
-
-# ----------------------------------------------------------------------
 # Acquisition parameters
 # ----------------------------------------------------------------------
-
-def estimate_tcspc_channels(
-    sync_rate: float, tcspc_resolution: float, buffer: int = 10
-) -> int:
-    """TCSPC channels covering one sync period, plus ``buffer`` spare ones.
-
-    Args:
-        sync_rate: Hz, e.g. ``reader.header.sync_rate``.
-        tcspc_resolution: Seconds per channel, e.g.
-            ``reader.header.tcspc_resolution``.
-        buffer: Spare channels; photons beyond the last channel are
-            discarded (with a DataQualityWarning from ImageReconstructor).
-    """
-    channels = int(np.ceil(1 / tcspc_resolution / sync_rate)) + buffer
-    return min(channels, DTIME_CHANNELS)
-
 
 def _gaussian(x, a, mu, sigma, c):
     return a * np.exp(-0.5 * ((x - mu) / sigma) ** 2) + c

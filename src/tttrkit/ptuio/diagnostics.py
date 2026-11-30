@@ -1,5 +1,7 @@
-"""Marker diagnostics: frame and line timing from marker arrays (nsync
-units) and the checks of a ScanConfig against the first frame; no I/O.
+"""Checks of the data: frame and line timing from marker arrays (nsync
+units), the check of a ScanConfig against the first frame, and whole-file
+checks for data that does not reconstruct as expected
+(:func:`analyze_markers`, :func:`photons_per_sync_period`).
 
 The first-frame check (:func:`scan_first_frame`) runs before
 reconstruction, which processes one chunk at a time and needs the line
@@ -13,18 +15,25 @@ sit at every multiple of lines_per_frame (= lines x sum(line_accumulations))
 line starts, whether the hardware marks the frame start or its end.
 Problems are reported, not diagnosed.
 
-The file-level entry points, which read a file and warn, are in
-:mod:`tttrkit.ptuio.workflow`.
+Its file-level entry point, which reads the file and warns, is
+:func:`tttrkit.ptuio.workflow.prescan_first_frame`.
 """
 
+from collections import Counter
 from collections.abc import Iterable
 from dataclasses import dataclass, field
 
 import numpy as np
 from numpy.typing import NDArray
 
-from .config import ScanConfig
-from .decoder import marker_events, resolve_markers
+from .config import (
+    DEFAULT_FRAME_START_MARKER_CHANNEL,
+    DEFAULT_LINE_START_MARKER_CHANNEL,
+    DEFAULT_LINE_STOP_MARKER_CHANNEL,
+    ScanConfig,
+)
+from .decoder import DTIME_CHANNELS, marker_events, resolve_markers
+from .reader import TTTRReader
 
 # Without line stop markers the line duration is guessed as this fraction of
 # the line period (the remainder being the flyback). A guess, so it is
@@ -445,3 +454,124 @@ def _line_duration(scan, config, frames, starts, stops, estimate_lines):
         issue = guessed_line_duration_issue(estimate)
         if issue:
             scan.issues.append(issue)
+
+
+# ----------------------------------------------------------------------
+# Whole-file checks
+# ----------------------------------------------------------------------
+
+def analyze_markers(
+        reader: TTTRReader,
+        max_accumulations: int = 64,
+        verbose = True,
+        *,
+        frame_start_marker_channel: int = DEFAULT_FRAME_START_MARKER_CHANNEL,
+        line_start_marker_channel: int = DEFAULT_LINE_START_MARKER_CHANNEL,
+        line_stop_marker_channel: int = DEFAULT_LINE_STOP_MARKER_CHANNEL,
+) -> dict:
+    """Count the markers of the whole file, per raw marker value and per
+    role (with the given marker channels), and list the (lines,
+    accumulations) pairs matching the line starts per frame marker."""
+    start_marker_count: int = 0
+    stop_marker_count: int = 0
+    frame_marker_count: int = 0
+    marker_distribution = Counter()
+
+    for events in reader.iter_events():
+        raw_markers = marker_events(events)
+        marker_distribution.update(count_marker_values(raw_markers))
+        frame_markers, start_markers, stop_markers = resolve_markers(
+            events,
+            frame_start_marker_channel,
+            line_start_marker_channel,
+            line_stop_marker_channel,
+        )
+        start_marker_count += len(start_markers)
+        stop_marker_count += len(stop_markers)
+        frame_marker_count += len(frame_markers)
+
+    marker_distribution = dict(marker_distribution)
+    frames = max(1, frame_marker_count) # suppose at least one frame, if it is image, even when there are no markers
+    lines_per_frame = start_marker_count // frames
+
+    suggestion_pairs = []
+    for i in range(1, max_accumulations + 1):
+        if lines_per_frame % i == 0:
+            lines = lines_per_frame // i
+            if 64 <= lines <= 4096:
+                suggestion_pairs.append((lines, i))
+
+
+    result = {
+        "line_start_count": start_marker_count,
+        "line_stop_count": stop_marker_count,
+        "frame_count": frame_marker_count,
+        "raw_marker_distribution": marker_distribution,
+        "suggested_combinations": suggestion_pairs,
+    }
+
+    if verbose: print(_format_marker_suggestions(result))
+    return result
+
+def _format_marker_suggestions(analysis_results: dict) -> str:
+    lines = []
+    lines.append("\n=== ALL MARKER EVENTS ===")
+    lines.append(f"{'  Channel':<12}{'Events detected':<12}")
+    lines.append("-" * 34)
+
+    for k, v in analysis_results["raw_marker_distribution"].items():
+        lines.append(f"  {k:<12}{v:<12}")
+
+    lines.append("\n=== RESOLVED MARKERS ===")
+    lines.append(
+        f"{'  Frame starts:':<15} {analysis_results['frame_count']:<2}"
+    )
+    lines.append(
+        f"{'  Line starts:':<15} {analysis_results['line_start_count']:<2}"
+    )
+    lines.append(
+        f"{'  Line stops:':<15} {analysis_results['line_stop_count']:<2}"
+    )
+
+    lines.append("\n=== POSSIBLE COMBINATIONS ===")
+    lines.append(f"{'  Lines':<12}{'Accumulations':<12}")
+    lines.append("-" * 34)
+
+    for k, v in analysis_results["suggested_combinations"]:
+        lines.append(f"  {k:<12}{v:<12}")
+
+    return "\n".join(lines)
+
+
+def photons_per_sync_period(
+    reader: TTTRReader, *, max_chunks: int | None = None, chunk_size: int = 1_000_000
+) -> np.ndarray:
+    """Photon counts by the sync period their TCSPC channel falls in.
+
+    A quick check of what lies beyond one sync period, without
+    reconstruction: every photon counts, in a line or not. Normally almost
+    all photons are in period 0 (decay tails and glitches add a few later
+    ones). Photons spread about evenly over the first d periods mean a sync
+    divider d whose periods the hardware did not fold; to keep them, set
+    tcspc_channels = estimate_tcspc_channels(sync_rate / d, ...).
+
+    Args:
+        reader: The file; read from the start of the data.
+        max_chunks: Read at most this many chunks (None: the whole file).
+        chunk_size: Records per read.
+
+    Returns:
+        Entry k: photons with k * P <= dtime < (k + 1) * P, where
+        P = 1 / (sync_rate * tcspc_resolution) is the sync period in TCSPC
+        channels; one entry for each period up to the highest dtime of 2**15.
+    """
+    period = 1 / (reader.header.sync_rate * reader.header.tcspc_resolution)
+    counts = np.zeros(int(np.ceil(DTIME_CHANNELS / period)), dtype=np.int64)
+    for i, events in enumerate(reader.iter_events(chunk_size)):
+        if i == max_chunks:
+            break
+        dtime = events["dtime"][events["special"] == 0]
+        counts += np.bincount(
+            (dtime / period).astype(np.int64), minlength=len(counts)
+        )[: len(counts)]
+    return counts

@@ -72,6 +72,13 @@ def test_clean_stream_attrs(chunk):
     }
 
 
+def test_default_tcspc_channels_cover_one_sync_period():
+    # ACQUISITION: 40 MHz at 5 ps, 5000 channels per sync period
+    config = ScanConfig(lines=LINES, pixels=PIXELS, frames=FRAMES, line_duration=10)
+    rec = ImageReconstructor(config, **ACQUISITION)
+    assert rec.tcspc_channels == 5000 + 10
+
+
 BIG = LINES * 200  # enough photons for one outlier to stay below 0.1 %
 
 
