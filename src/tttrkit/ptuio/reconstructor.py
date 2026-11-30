@@ -23,7 +23,7 @@ from .decoder import (
     photon_events,
     resolve_markers,
 )
-from .marker_timing import (
+from .diagnostics import (
     estimate_line_duration,
     frame_boundary_mismatch,
     guessed_line_duration_issue,
@@ -166,9 +166,11 @@ class ImageReconstructor:
         if config.line_duration is None:
             raise ValueError(
                 "ScanConfig.line_duration is not set. Run "
-                "tttrkit.ptuio.prescan.prescan_first_frame(reader, config) "
+                "tttrkit.ptuio.prescan_first_frame(reader, config) "
                 "first: it estimates the line duration from the first frame "
-                "of the data and fills it in. Or set it explicitly."
+                "of the data and fills it in. Or set it explicitly, or use "
+                "tttrkit.ptuio.reconstruct_image(reader, config), which "
+                "runs the pre-scan itself."
             )
         if config.line_duration <= 0:
             raise ValueError(
@@ -520,7 +522,8 @@ class ImageReconstructor:
 
         print("Reconstruction finished.")
 
-        return xr.Dataset(data, coords=coords, attrs=self._data_quality())
+        attrs = {"line_duration": self.line_duration, **self._data_quality()}
+        return xr.Dataset(data, coords=coords, attrs=attrs)
 
     def _data_quality(self) -> dict:
         """Warn about significant losses; return counts for Dataset.attrs.

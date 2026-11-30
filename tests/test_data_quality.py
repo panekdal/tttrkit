@@ -7,7 +7,7 @@ import numpy as np
 import pytest
 
 from tttrkit.ptuio.decoder import event_dtype
-from tttrkit.ptuio.prescan import prescan_events
+from tttrkit.ptuio.workflow import prescan_events
 from tttrkit.ptuio.reconstructor import (
     DataQualityWarning,
     FrameSyncWarning,
@@ -61,6 +61,7 @@ def test_clean_stream_attrs(chunk):
     ds, quality = run(make_stream(), chunk=chunk)
     assert quality == []
     assert ds.attrs == {
+        "line_duration": PERIOD * 8 // 10,  # the stop markers of make_stream
         "photons_in_lines": IN_LINES,
         "photons_discarded_tcspc": 0,
         "photons_discarded_detector": 0,

@@ -2,28 +2,22 @@
 
 The usual workflow::
 
-    from tttrkit.ptuio import (
-        ImageReconstructor, ScanConfig, T3OverflowCorrector, TTTRReader,
-        prescan_first_frame,
-    )
+    from tttrkit.ptuio import ScanConfig, TTTRReader, reconstruct_image
 
     reader = TTTRReader(path)
     config = ScanConfig(lines=512, pixels=512)
-    prescan_first_frame(reader, config)  # checks config, fills line_duration
-    rec = ImageReconstructor(
-        config,
-        sync_rate=reader.header.sync_rate,
-        tcspc_resolution=reader.header.tcspc_resolution,
-    )
-    corrector = T3OverflowCorrector()
-    for chunk in reader.iter_chunks():
-        rec.update(corrector.correct(chunk))
-    ds = rec.finalize()
+    ds = reconstruct_image(reader, config)
 
-Estimation from the data (TCSPC channels, bidirectional alignment) is in
-:mod:`tttrkit.ptuio.calibration`, marker diagnostics in
-:mod:`tttrkit.ptuio.diagnostics`; lower-level pieces (record decoding,
-marker timing) in their own submodules.
+reconstruct_image checks the config against the first frame and fills in
+the line duration (prescan_first_frame), then runs an ImageReconstructor
+over all events (``reader.iter_events()``). Run these steps yourself to
+process the chunks differently.
+
+The steps run on a whole file are in :mod:`tttrkit.ptuio.workflow` (also
+the estimation of acquisition parameters from the data and marker counts),
+the per-chunk building blocks in :mod:`tttrkit.ptuio.reconstructor` and
+:mod:`tttrkit.ptuio.diagnostics`, record decoding in
+:mod:`tttrkit.ptuio.decoder`.
 """
 
 from .config import (
@@ -32,13 +26,21 @@ from .config import (
     ScanConfig,
     ScanConfigWarning,
 )
-from .decoder import T3OverflowCorrector
-from .prescan import FirstFrameScan, prescan_events, prescan_first_frame
+from .diagnostics import FirstFrameScan
 from .reader import TTTRReader
 from .reconstructor import (
     ImageReconstructor,
     SegmentReconstructor,
     TraceReconstructor,
+)
+from .workflow import (
+    analyze_markers,
+    estimate_bidirectional_prealign,
+    estimate_bidirectional_shift,
+    estimate_tcspc_channels,
+    prescan_events,
+    prescan_first_frame,
+    reconstruct_image,
 )
 
 __all__ = [
@@ -49,9 +51,13 @@ __all__ = [
     "ScanConfig",
     "ScanConfigWarning",
     "SegmentReconstructor",
-    "T3OverflowCorrector",
     "TTTRReader",
     "TraceReconstructor",
+    "analyze_markers",
+    "estimate_bidirectional_prealign",
+    "estimate_bidirectional_shift",
+    "estimate_tcspc_channels",
     "prescan_events",
     "prescan_first_frame",
+    "reconstruct_image",
 ]

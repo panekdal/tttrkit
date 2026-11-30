@@ -1,20 +1,248 @@
-"""Acquisition parameters estimated from the data: TCSPC channels and the
-bidirectional forward/backward alignment."""
+"""The steps run on a whole file, each taking a reader and a ScanConfig.
 
+- :func:`reconstruct_image`: the usual workflow in one call.
+- :func:`prescan_first_frame`: check a ScanConfig against the first frame
+  and fill in its line duration (needed before ImageReconstructor).
+- :func:`analyze_markers`: marker counts of the whole file, for data that
+  does not reconstruct as expected.
+- :func:`estimate_tcspc_channels`, :func:`estimate_bidirectional_prealign`,
+  :func:`estimate_bidirectional_shift`: acquisition parameters estimated
+  from the data.
+
+The per-chunk building blocks they use are in :mod:`.reconstructor`
+(events in, images out) and :mod:`.diagnostics` (marker arrays in, checks
+out).
+"""
+
+from collections import Counter
+from collections.abc import Iterable, Sequence
 import copy
+import warnings
 
 import numpy as np
 import xarray as xr
 from scipy.optimize import curve_fit
 from scipy.signal import correlate
 
-from .config import ScanConfig
-from .decoder import DTIME_CHANNELS, T3OverflowCorrector, resolve_markers
-from .marker_timing import analyze_stop_marker_timing
-from .prescan import prescan_first_frame
+from .config import (
+    DEFAULT_FRAME_START_MARKER_CHANNEL,
+    DEFAULT_LINE_START_MARKER_CHANNEL,
+    DEFAULT_LINE_STOP_MARKER_CHANNEL,
+    ScanConfig,
+    ScanConfigWarning,
+)
+from .decoder import DTIME_CHANNELS, event_dtype, marker_events, resolve_markers
+from .diagnostics import (
+    FirstFrameScan,
+    analyze_stop_marker_timing,
+    count_marker_values,
+    scan_first_frame,
+)
 from .reader import TTTRReader
-from .reconstructor import SegmentReconstructor
+from .reconstructor import ImageReconstructor, SegmentReconstructor
 
+
+# ----------------------------------------------------------------------
+# Image reconstruction
+# ----------------------------------------------------------------------
+
+def reconstruct_image(
+    reader: TTTRReader,
+    config: ScanConfig,
+    *,
+    roi_mask: np.ndarray | None = None,
+    outputs: Sequence[str] | None = None,
+    tcspc_channels: int = DTIME_CHANNELS,
+    chunk_size: int = 1_000_000,
+) -> xr.Dataset:
+    """Reconstruct the image of a whole file.
+
+    Runs :func:`prescan_first_frame` on a copy of ``config`` (the caller's
+    config is not changed), then an ImageReconstructor over all events,
+    with the sync rate and TCSPC resolution of the file header. The line
+    duration used is in the ``line_duration`` attr (nsync units).
+
+    Args:
+        reader: The file; read from the start of the data.
+        config: The ScanConfig. With ``line_duration`` None, it is estimated
+            from the first frame.
+        roi_mask, outputs, tcspc_channels: As for ImageReconstructor.
+        chunk_size: Records per read.
+
+    Returns:
+        The Dataset of ImageReconstructor.finalize. Problems found by the
+        pre-scan are issued as ScanConfigWarning.
+    """
+    config = copy.deepcopy(config)
+    prescan_first_frame(reader, config, chunk_size=chunk_size)
+    rec = ImageReconstructor(
+        config,
+        sync_rate=reader.header.sync_rate,
+        tcspc_resolution=reader.header.tcspc_resolution,
+        roi_mask=roi_mask,
+        outputs=outputs,
+        tcspc_channels=tcspc_channels,
+    )
+    for events in reader.iter_events(chunk_size):
+        rec.update(events)
+    return rec.finalize()
+
+
+# ----------------------------------------------------------------------
+# First-frame pre-scan
+# ----------------------------------------------------------------------
+
+def prescan_first_frame(
+    reader: TTTRReader,
+    config: ScanConfig,
+    *,
+    chunk_size: int = 1_000_000,
+    warn: bool = True,
+) -> FirstFrameScan:
+    """Check ``config`` against the first frame; fill in its line duration.
+
+    See :mod:`.diagnostics` for what is checked. Typical use::
+
+        prescan_first_frame(reader, config)  # fills config.line_duration
+        rec = ImageReconstructor(
+            config,
+            sync_rate=reader.header.sync_rate,
+            tcspc_resolution=reader.header.tcspc_resolution,
+        )
+        for events in reader.iter_events():
+            rec.update(events)
+        ds = rec.finalize()
+
+    or all of it with :func:`reconstruct_image`.
+
+    Args:
+        reader: Read from the start of the data.
+        config: The ScanConfig to check. If ``config.line_duration`` is
+            None, it is set to the estimate (if one could be made);
+            otherwise it is checked: it must not exceed the line period.
+            An estimate without line stop markers is a guess and is
+            reported as an issue.
+        chunk_size: Records per read.
+        warn: Issue every problem found as a ScanConfigWarning.
+
+    Returns:
+        A FirstFrameScan. If the line duration could not be estimated,
+        config.line_duration stays None and ImageReconstructor refuses it.
+    """
+    scan = scan_first_frame(reader.iter_events(chunk_size), config)
+    return _report(scan, warn)
+
+
+def prescan_events(
+    chunks: Iterable[np.ndarray],
+    config: ScanConfig,
+    *,
+    warn: bool = True,
+) -> FirstFrameScan:
+    """As :func:`prescan_first_frame`, for overflow-corrected event chunks
+    (``event_dtype``) starting at the start of the data, e.g. synthetic
+    data; they are consumed only as far as needed."""
+    return _report(scan_first_frame(chunks, config), warn)
+
+
+def _report(scan: FirstFrameScan, warn: bool) -> FirstFrameScan:
+    if warn:
+        for issue in scan.issues:
+            # Attributed to the caller of the public function
+            warnings.warn(issue, ScanConfigWarning, stacklevel=3)
+    return scan
+
+
+# ----------------------------------------------------------------------
+# Marker counts
+# ----------------------------------------------------------------------
+
+def analyze_markers(
+        reader: TTTRReader,
+        max_accumulations: int = 64,
+        verbose = True,
+        *,
+        frame_start_marker_channel: int = DEFAULT_FRAME_START_MARKER_CHANNEL,
+        line_start_marker_channel: int = DEFAULT_LINE_START_MARKER_CHANNEL,
+        line_stop_marker_channel: int = DEFAULT_LINE_STOP_MARKER_CHANNEL,
+) -> dict:
+    """Count the markers of the whole file, per raw marker value and per
+    role (with the given marker channels), and list the (lines,
+    accumulations) pairs matching the line starts per frame marker."""
+    start_marker_count: int = 0
+    stop_marker_count: int = 0
+    frame_marker_count: int = 0
+    marker_distribution = Counter()
+
+    for events in reader.iter_events():
+        raw_markers = marker_events(events)
+        marker_distribution.update(count_marker_values(raw_markers))
+        frame_markers, start_markers, stop_markers = resolve_markers(
+            events,
+            frame_start_marker_channel,
+            line_start_marker_channel,
+            line_stop_marker_channel,
+        )
+        start_marker_count += len(start_markers)
+        stop_marker_count += len(stop_markers)
+        frame_marker_count += len(frame_markers)
+
+    marker_distribution = dict(marker_distribution)
+    frames = max(1, frame_marker_count) # suppose at least one frame, if it is image, even when there are no markers
+    lines_per_frame = start_marker_count // frames
+
+    suggestion_pairs = []
+    for i in range(1, max_accumulations + 1):
+        if lines_per_frame % i == 0:
+            lines = lines_per_frame // i
+            if 64 <= lines <= 4096:
+                suggestion_pairs.append((lines, i))
+
+
+    result = {
+        "line_start_count": start_marker_count,
+        "line_stop_count": stop_marker_count,
+        "frame_count": frame_marker_count,
+        "raw_marker_distribution": marker_distribution,
+        "suggested_combinations": suggestion_pairs,
+    }
+
+    if verbose: print(_format_marker_suggestions(result))
+    return result
+
+def _format_marker_suggestions(analysis_results: dict) -> str:
+    lines = []
+    lines.append("\n=== ALL MARKER EVENTS ===")
+    lines.append(f"{'  Channel':<12}{'Events detected':<12}")
+    lines.append("-" * 34)
+
+    for k, v in analysis_results["raw_marker_distribution"].items():
+        lines.append(f"  {k:<12}{v:<12}")
+
+    lines.append("\n=== RESOLVED MARKERS ===")
+    lines.append(
+        f"{'  Frame starts:':<15} {analysis_results['frame_count']:<2}"
+    )
+    lines.append(
+        f"{'  Line starts:':<15} {analysis_results['line_start_count']:<2}"
+    )
+    lines.append(
+        f"{'  Line stops:':<15} {analysis_results['line_stop_count']:<2}"
+    )
+
+    lines.append("\n=== POSSIBLE COMBINATIONS ===")
+    lines.append(f"{'  Lines':<12}{'Accumulations':<12}")
+    lines.append("-" * 34)
+
+    for k, v in analysis_results["suggested_combinations"]:
+        lines.append(f"  {k:<12}{v:<12}")
+
+    return "\n".join(lines)
+
+
+# ----------------------------------------------------------------------
+# Acquisition parameters
+# ----------------------------------------------------------------------
 
 def estimate_tcspc_channels(
     sync_rate: float, tcspc_resolution: float, buffer: int = 10
@@ -88,28 +316,22 @@ def _read_probe_chunk(
     skip_chunks: int,
     verbose: bool,
 ) -> tuple[np.ndarray, int]:
-    """Reset the reader, skip ``skip_chunks`` chunks (tracking forward/backward
-    line parity through them, since overflow correction is stateful and must
-    still process them), then read+correct one more chunk to probe/test.
+    """Skip ``skip_chunks`` event chunks from the start of the data (tracking
+    the forward/backward line parity through them), and return the next one
+    to probe/test.
 
-    Returns the corrected probe chunk and the parity (0=forward, 1=backward)
-    of its first line, needed to know whether local line index 0 is really
-    forward or backward.
+    Returns the probe chunk (empty past the end of the data) and the parity
+    (0=forward, 1=backward) of its first line, needed to know whether local
+    line index 0 is really forward or backward.
     """
-    reader.reset()
-    corrector = T3OverflowCorrector()
-
     parity = 0
-    for i in range(skip_chunks):
-        skipped_chunk = reader.read(count=chunk_size)
-        corrected_skipped = corrector.correct(skipped_chunk)
-        parity = _skipped_line_parity(corrected_skipped, config, parity)
+    for i, events in enumerate(reader.iter_events(chunk_size)):
+        if i == skip_chunks:
+            return events, parity
+        parity = _skipped_line_parity(events, config, parity)
         if verbose:
             print(f"Skipped chunk {i + 1}/{skip_chunks}")
-
-    chunk = reader.read(count=chunk_size)
-    corrected_chunk = corrector.correct(chunk)
-    return corrected_chunk, parity
+    return np.empty(0, dtype=event_dtype), parity
 
 
 def _with_line_duration(reader: TTTRReader, config: ScanConfig) -> ScanConfig:

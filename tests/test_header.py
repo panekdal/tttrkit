@@ -5,7 +5,7 @@ import struct
 import numpy as np
 import pytest
 
-from tttrkit.ptuio.calibration import estimate_tcspc_channels
+from tttrkit.ptuio.workflow import estimate_tcspc_channels
 from tttrkit.ptuio.decoder import DTIME_CHANNELS, T3_WRAPAROUND, TTTRType, event_dtype
 from tttrkit.ptuio.file import Header, TagTypes
 from tttrkit.ptuio.reader import TTTRReader

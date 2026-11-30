@@ -31,7 +31,11 @@ from napari_flopa.core.processing.reconstruction import (  # noqa: E402
     reconstruct_ptu_to_dataset,
 )
 
-from tttrkit.ptuio.reconstructor import ImageReconstructor, ScanConfig  # noqa: E402
+from tttrkit.ptuio import (  # noqa: E402
+    ImageReconstructor,
+    ScanConfig,
+    prescan_first_frame,
+)
 
 FULL_TCSPC = 2**15
 
@@ -56,9 +60,9 @@ def test_napari_flopa_pipeline(ptu):
 
     with contextlib.redirect_stdout(io.StringIO()):
         # tttrkit directly, as the regression harness reads the sidecar
-        reader, corr = h._open(ptu)
+        reader = h._open(ptu)
         cfg = ScanConfig(**config)
-        h.prescan(reader, cfg, h.CHUNK_SIZE)
+        prescan_first_frame(reader, cfg, chunk_size=h.CHUNK_SIZE)
         rec = ImageReconstructor(
             cfg,
             outputs=["photon_count"],
@@ -66,8 +70,8 @@ def test_napari_flopa_pipeline(ptu):
             sync_rate=reader.header.sync_rate,
             tcspc_resolution=reader.header.tcspc_resolution,
         )
-        for chunk in reader.iter_chunks(h.CHUNK_SIZE):
-            rec.update(corr.correct(chunk))
+        for events in reader.iter_events(h.CHUNK_SIZE):
+            rec.update(events)
         direct = rec.finalize()
 
         # napari-flopa: its own config loader and pipeline

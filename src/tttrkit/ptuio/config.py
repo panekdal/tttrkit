@@ -32,7 +32,7 @@ class FrameSyncWarning(DataQualityWarning):
 class ScanConfigWarning(DataQualityWarning):
     """The first frame of the data does not match the ScanConfig.
 
-    Issued by :func:`tttrkit.ptuio.prescan.prescan_first_frame` and, for the
+    Issued by :func:`tttrkit.ptuio.prescan_first_frame` and, for the
     line duration, by SegmentReconstructor.
     """
 
@@ -63,7 +63,7 @@ class ScanConfig:
 
     ``line_duration`` (nsync units) is the photon-acceptance window of a line
     before delays are applied. ImageReconstructor requires it; if None,
-    :func:`tttrkit.ptuio.prescan.prescan_first_frame` estimates it from the
+    :func:`tttrkit.ptuio.prescan_first_frame` estimates it from the
     first frame of the data and fills it in. SegmentReconstructor estimates
     it from its own chunk when None. Without line stop markers the estimate
     is a guess (a fraction of the line period) and a ScanConfigWarning says

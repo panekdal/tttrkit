@@ -5,7 +5,7 @@ import warnings
 import numpy as np
 import pytest
 
-from tttrkit.ptuio.prescan import prescan_events
+from tttrkit.ptuio.workflow import prescan_events
 from tttrkit.ptuio.reconstructor import (
     ScanConfig,
     ScanConfigWarning,

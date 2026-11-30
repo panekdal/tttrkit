@@ -30,7 +30,6 @@ from __future__ import annotations
 import argparse
 import contextlib
 import hashlib
-import inspect
 import io
 import json
 import os
@@ -118,7 +117,7 @@ def sidecar_config(ptu: Path) -> tuple[dict, dict] | None:
         for key in seconds + ("bidirectional_phase_shift",):
             scan.pop(key, None)
     elif any(scan.get(k) is not None for k in seconds):
-        reader, _ = _open(ptu)
+        reader = _open(ptu)
         sync_rate = reader.header.sync_rate
         for key in seconds:
             if scan.get(key) is not None:
@@ -179,18 +178,10 @@ def discover_cases(data_dir: Path, refs_dir: Path | None = None) -> list[Case]:
 # ----------------------------------------------------------------------
 # Reconstruction and fingerprint
 # ----------------------------------------------------------------------
-def _supported_kwargs(func, kwargs: dict) -> dict:
-    """Drop kwargs an older version of the API does not accept."""
-    params = inspect.signature(func).parameters
-    return {k: v for k, v in kwargs.items() if k in params}
-
-
 def _open(path: Path):
-    from tttrkit.ptuio.decoder import T3OverflowCorrector
     from tttrkit.ptuio.reader import TTTRReader
 
-    reader = TTTRReader(str(path))
-    return reader, T3OverflowCorrector()
+    return TTTRReader(str(path))
 
 
 def infer_config(path: Path) -> dict:
@@ -201,11 +192,10 @@ def infer_config(path: Path) -> dict:
     )
     from tttrkit.ptuio.decoder import photon_events, resolve_markers
 
-    reader, corr = _open(path)
+    reader = _open(path)
     line_nsyncs, frame_nsyncs = [], []
     max_channel = 0
-    for chunk in reader.iter_chunks(CHUNK_SIZE):
-        ev = corr.correct(chunk)
+    for ev in reader.iter_events(CHUNK_SIZE):
         frame_m, start_m, _ = resolve_markers(
             ev,
             DEFAULT_FRAME_START_MARKER_CHANNEL,
@@ -250,19 +240,9 @@ def _hash(a: np.ndarray) -> str:
     return h.hexdigest()
 
 
-def prescan(reader, cfg, chunk_size: int):
-    """First-frame pre-scan (fills cfg.line_duration); None on an older
-    tttrkit, whose ImageReconstructor estimated the line duration itself."""
-    try:
-        from tttrkit.ptuio.prescan import prescan_first_frame
-    except ImportError:
-        return None
-    return prescan_first_frame(reader, cfg, chunk_size=chunk_size)
-
-
 def reconstruct(path: Path, config: dict, recon_kwargs: dict, chunk_size: int) -> dict:
+    from tttrkit.ptuio import ImageReconstructor, ScanConfig, prescan_first_frame
     from tttrkit.ptuio.decoder import DTIME_CHANNELS
-    from tttrkit.ptuio.reconstructor import ImageReconstructor, ScanConfig
 
     rk ={"outputs": ["photon_count", "mean_arrival_time", "tcspc_histogram"]}
     rk.update(recon_kwargs)
@@ -273,22 +253,21 @@ def reconstruct(path: Path, config: dict, recon_kwargs: dict, chunk_size: int) -
     bin_factor = max(1, channels // 512)
     binned_channels = -(-channels // bin_factor) * bin_factor
     rk["tcspc_channels"] = min(binned_channels, DTIME_CHANNELS)
-    cfg = ScanConfig(**_supported_kwargs(ScanConfig.__init__, config))
+    cfg = ScanConfig(**config)
 
-    reader, corr = _open(path)
+    reader = _open(path)
     out = io.StringIO()
     with warnings.catch_warnings(record=True) as caught, contextlib.redirect_stdout(out):
         warnings.simplefilter("always")
-        scan = prescan(reader, cfg, chunk_size)
-        rk.update(
+        scan = prescan_first_frame(reader, cfg, chunk_size=chunk_size)
+        rec = ImageReconstructor(
+            cfg,
             sync_rate=reader.header.sync_rate,
             tcspc_resolution=reader.header.tcspc_resolution,
+            **rk,
         )
-        rec = ImageReconstructor(
-            cfg, **_supported_kwargs(ImageReconstructor.__init__, rk)
-        )
-        for chunk in reader.iter_chunks(chunk_size):
-            rec.update(corr.correct(chunk))
+        for events in reader.iter_events(chunk_size):
+            rec.update(events)
         ds = rec.finalize()
 
     hist = ds["tcspc_histogram"].values
@@ -300,7 +279,7 @@ def reconstruct(path: Path, config: dict, recon_kwargs: dict, chunk_size: int) -
 
     pc = ds["photon_count"].values  # (frame, sequence, line, pixel, channel)
     line_profile = pc.sum(axis=(3, 4), dtype=np.int64)
-    events = getattr(rec, "frame_sync_events", [])
+    events = rec.frame_sync_events
     printed = sorted(
         {l.strip() for l in out.getvalue().splitlines()}
         - {"", "Reconstruction finished."}
@@ -315,15 +294,14 @@ def reconstruct(path: Path, config: dict, recon_kwargs: dict, chunk_size: int) -
         "column_profile": pc.sum(axis=(0, 2), dtype=np.int64),
         "tcspc_profile": ds["tcspc_histogram"].values.sum(axis=0),
         "total_photons": int(pc.sum(dtype=np.int64)),
-        "line_duration": getattr(rec, "line_duration", None)
-        or getattr(cfg, "line_duration", None),
+        "line_duration": rec.line_duration,
         "empty_lines": int((line_profile == 0).sum()),
         "frame_sync": {
             a: sum(e["action"] == a for e in events)
             for a in sorted({e["action"] for e in events})
         },
         # informational only, not compared
-        "prescan": None if scan is None else {
+        "prescan": {
             "issues": len(scan.issues),
             "measured_lines_per_frame": scan.measured_lines_per_frame,
             "line_duration_source": scan.line_duration_source,

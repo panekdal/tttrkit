@@ -11,7 +11,7 @@ import numpy as np
 import pytest
 
 from tttrkit.ptuio.decoder import event_dtype
-from tttrkit.ptuio.prescan import prescan_events
+from tttrkit.ptuio.workflow import prescan_events
 from tttrkit.ptuio.reconstructor import (
     FrameSyncWarning,
     ImageReconstructor,
