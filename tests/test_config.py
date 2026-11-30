@@ -88,28 +88,3 @@ def test_image_reconstructor_requires_acquisition_values(missing):
     given = {k: v for k, v in ACQUISITION.items() if k != missing}
     with pytest.raises(TypeError, match=missing):
         ImageReconstructor(config, **given)
-
-
-def test_histogram_binning_affects_only_the_histogram():
-    from tttrkit.ptuio.prescan import prescan_events
-    from test_frame_sync import make_stream
-
-    events = make_stream()
-
-    def run(factor):
-        config = ScanConfig(lines=8, pixels=4, frames=3, max_detector_channels=2)
-        prescan_events([events], config, warn=False)
-        rec = ImageReconstructor(
-            config, tcspc_channels=1024, tcspc_bin_factor=factor, **ACQUISITION
-        )
-        rec.update(events)
-        return rec.finalize()
-
-    raw, binned = run(1), run(4)
-    assert binned.tcspc_resolution == raw.tcspc_resolution == ACQUISITION["tcspc_resolution"]
-    assert binned.tcspc_histogram_resolution == 4 * raw.tcspc_histogram_resolution
-    assert binned.omega == raw.omega
-    np.testing.assert_allclose(binned.phasor_g, raw.phasor_g)
-    np.testing.assert_allclose(binned.phasor_s, raw.phasor_s)
-    np.testing.assert_array_equal(binned.mean_arrival_time, raw.mean_arrival_time)
-    assert binned.sizes["tcspc_time"] * 4 == raw.sizes["tcspc_time"]

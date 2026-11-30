@@ -12,3 +12,5 @@ build/
 tests/realdata_samples/**/*.ptu
 tests/realdata_samples/corpus_fingerprints/
 *.bak
+# Local settings (data locations), see .env.example
+.env

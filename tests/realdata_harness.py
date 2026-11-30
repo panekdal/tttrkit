@@ -261,13 +261,18 @@ def prescan(reader, cfg, chunk_size: int):
 
 
 def reconstruct(path: Path, config: dict, recon_kwargs: dict, chunk_size: int) -> dict:
+    from tttrkit.ptuio.decoder import DTIME_CHANNELS
     from tttrkit.ptuio.reconstructor import ImageReconstructor, ScanConfig
 
-    rk = {"outputs": ["photon_count", "mean_arrival_time", "tcspc_histogram"]}
+    rk ={"outputs": ["photon_count", "mean_arrival_time", "tcspc_histogram"]}
     rk.update(recon_kwargs)
-    rk.setdefault(
-        "tcspc_bin_factor", max(1, rk.get("tcspc_channels", 2**15) // 512)
-    )
+    # The histogram is binned to about 512 bins to keep the fingerprints
+    # small. tcspc_channels is rounded up to a multiple of the bin factor, so
+    # that the binned histogram covers whole bins.
+    channels = rk.get("tcspc_channels", DTIME_CHANNELS)
+    bin_factor = max(1, channels // 512)
+    binned_channels = -(-channels // bin_factor) * bin_factor
+    rk["tcspc_channels"] = min(binned_channels, DTIME_CHANNELS)
     cfg = ScanConfig(**_supported_kwargs(ScanConfig.__init__, config))
 
     reader, corr = _open(path)
@@ -285,6 +290,13 @@ def reconstruct(path: Path, config: dict, recon_kwargs: dict, chunk_size: int) -
         for chunk in reader.iter_chunks(chunk_size):
             rec.update(corr.correct(chunk))
         ds = rec.finalize()
+
+    hist = ds["tcspc_histogram"].values
+    pad = binned_channels - hist.shape[-1]
+    hist = np.pad(hist, [(0, 0)] * (hist.ndim - 1) + [(0, pad)])
+    hist = hist.reshape(*hist.shape[:-1], -1, bin_factor).sum(axis=-1)
+    ds = ds.drop_vars("tcspc_histogram")
+    ds["tcspc_histogram"] = (("frame", "sequence", "channel", "tcspc_bin"), hist)
 
     pc = ds["photon_count"].values  # (frame, sequence, line, pixel, channel)
     line_profile = pc.sum(axis=(3, 4), dtype=np.int64)

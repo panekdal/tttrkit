@@ -1,0 +1,3 @@
+# Commit notebooks without outputs (one-time setup per clone: see examples/README.md)
+*.ipynb filter=nbstripout
+*.ipynb diff=ipynb

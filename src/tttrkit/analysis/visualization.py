@@ -160,10 +160,7 @@ def draw_universal_circle(
 
     ax.set_xlim(xlim)
     ax.set_ylim(ylim)
-
-
-    # Clean formatting
-    ax.set_aspect('equal', adjustable = 'datalim')
+    ax.set_aspect('equal', adjustable = 'box')
 
 
 def plot_decay(decays, labels, time_axis=None, title=None):

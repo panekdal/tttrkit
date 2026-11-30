@@ -126,7 +126,6 @@ class ImageReconstructor:
         roi_mask: np.ndarray | None = None,
         outputs: Sequence[str] | None = None,
         tcspc_channels: int = DTIME_CHANNELS,
-        tcspc_bin_factor: int = 1,
     ):
         """
         Initialize an image reconstructor.
@@ -141,9 +140,8 @@ class ImageReconstructor:
 
             tcspc_resolution (float): Raw TCSPC resolution in seconds per
                 dtime channel (``reader.header.tcspc_resolution``). The unit
-                of dtime and of mean_arrival_time; reported as-is in the
-                output. The histogram bins are tcspc_bin_factor times wider
-                (output tcspc_histogram_resolution).
+                of dtime, of mean_arrival_time and of the tcspc_histogram
+                bins; reported as-is in the output.
 
             roi_mask (ndarray, optional): Binary mask of shape (lines, pixels)
                 to restrict processing to specific regions.
@@ -160,16 +158,7 @@ class ImageReconstructor:
                 with dtime >= tcspc_channels are discarded (with a
                 DataQualityWarning if many). Cannot exceed 2**15, since dtime
                 has 15-bit resolution (the default, which keeps every
-                photon). The histogram has tcspc_channels / tcspc_bin_factor
-                bins.
-
-            tcspc_bin_factor (int): Number of raw TCSPC channels to combine
-                into a single histogram bin (e.g. 4 combines every 4 channels
-                into 1), reducing resolution but also memory and noise for
-                over-resolved acquisitions. Only affects tcspc_histogram;
-                mean_arrival_time and phasor keep full raw dtime resolution.
-                If it does not evenly divide tcspc_channels, tcspc_channels
-                is rounded up to the nearest multiple. Default: 1 (no binning).
+                photon). The histogram has tcspc_channels bins.
         """
 
         if not isinstance(config, ScanConfig):
@@ -191,17 +180,11 @@ class ImageReconstructor:
             raise ValueError(
                 "sync_rate and tcspc_resolution must be positive"
             )
-        if not isinstance(tcspc_bin_factor, (int, np.integer)) or tcspc_bin_factor < 1:
-            raise ValueError("tcspc_bin_factor must be a positive integer")
         if tcspc_channels > DTIME_CHANNELS:
             raise ValueError(
                 f"tcspc_channels cannot exceed {DTIME_CHANNELS} "
                 "(dtime has 15-bit resolution)"
             )
-        # Round up to the nearest multiple of tcspc_bin_factor
-        tcspc_channels = int(
-            np.ceil(tcspc_channels / tcspc_bin_factor) * tcspc_bin_factor
-        )
         # A copy: the output arrays and the frame sync state are built for
         # this config, so later changes to the caller's config must not
         # reach a running reconstruction. Reconstruct again for a new one.
@@ -232,11 +215,8 @@ class ImageReconstructor:
         self._resolve_dependencies()
 
         self.tcspc_channels = tcspc_channels
-        self.tcspc_bin_factor = tcspc_bin_factor
-        self.tcspc_histogram_channels = tcspc_channels // tcspc_bin_factor
-        # Raw dtime channel width, and the width of a histogram bin
+        # Raw dtime channel width, also the width of a histogram bin
         self.tcspc_resolution = tcspc_resolution
-        self.tcspc_histogram_resolution = tcspc_resolution * tcspc_bin_factor
         # Phase per raw dtime channel: phasors are computed from raw dtimes
         self.omega = 2 * np.pi * sync_rate * self.tcspc_resolution
         self.sync_rate = sync_rate
@@ -254,7 +234,7 @@ class ImageReconstructor:
                     self.config.frames,
                     self.config.num_sequences,
                     self.config.max_detector_channels,
-                    self.tcspc_histogram_channels,
+                    self.tcspc_channels,
                 ),
                 dtype=np.uint64,
             )  # existing shape logic
@@ -402,7 +382,6 @@ class ImageReconstructor:
         channels = max(active_detectors, default=0) + 1
 
         data["tcspc_resolution"] = ((), self.tcspc_resolution)
-        data["tcspc_histogram_resolution"] = ((), self.tcspc_histogram_resolution)
         data["omega"] = ((), self.omega)
 
         if "tcspc_histogram" in self.requested_outputs:
@@ -526,8 +505,8 @@ class ImageReconstructor:
             "line": np.arange(self.config.lines),
             "pixel": np.arange(self.config.pixels),
             "channel": np.arange(channels),
-            "tcspc_time": np.arange(self.tcspc_histogram_channels)
-            * self.tcspc_histogram_resolution,
+            "tcspc_time": np.arange(self.tcspc_channels)
+            * self.tcspc_resolution,
         }
 
         # Determine used dimensions
@@ -932,18 +911,12 @@ class ImageReconstructor:
             )
 
         if "tcspc_hist" in self._required:
-            # Only the histogram is binned; arrival time/phasor keep raw resolution
-            hist_dtimes = (
-                dtimes // self.tcspc_bin_factor
-                if self.tcspc_bin_factor > 1
-                else dtimes
-            )
             sequence = self._sequence_pattern[
                 lines % len(self._sequence_pattern)
             ]
             np.add.at(
                 self.tcspc_hist,
-                (frames, sequence, channels, hist_dtimes),
+                (frames, sequence, channels, dtimes),
                 1,
             )
 
