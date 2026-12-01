@@ -1,12 +1,10 @@
 # tttrkit examples
 
-Jupyter notebooks in `src/examples/` showing basic tttrkit workflows on real data:
-
-| Notebook | Shows | Data |
-|---|---|---|
-| `example_01_bidirectional_linear_masking.ipynb` | bidirectional scan alignment, background masking, decays, phasor calibration without a reference | `Zeiss_LSM880_HydraHarp400/NADH.ptu` |
-| `example_03_sted_4sequences.ipynb` | four line sequences (confocal and STED, two channels), curtain view | `Abberior_Infinity_MultiHarp150/STED_4seq/Cells_2C.ptu` |
-| `example_04_phasor_calibration.ipynb` | phasor calibration with a reference dye, lifetime image, self-calibration | `Abberior_Infinity_MultiHarp150/convalaria/reference_STAR488_in_water_500px_1accu.ptu`, `Abberior_Infinity_MultiHarp150/convalaria/convalaria_px500_f3_ch1_accu1.ptu` |
+Jupyter notebooks in `src/examples/` showing basic tttrkit workflows on real
+measurements from different microscopes: image reconstruction from PTU files,
+scan configurations (bidirectional scans, line sequences and accumulations),
+fluorescence decays, and phasor analysis with calibration. Each notebook
+explains its steps and names the data file it needs at the top.
 
 ## Setup
 
@@ -27,7 +25,7 @@ uv run jupyter lab
 
 or open a notebook in VS Code and select the `.venv` interpreter of the repository as the kernel.
 
-The curtain view in example 3 uses ipywidgets and needs a running kernel; it does not show in a static copy of the notebook.
+Interactive widgets (for example stackview viewers) need a running kernel; they do not show in a static copy of a notebook.
 
 ## Data
 
