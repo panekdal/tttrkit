@@ -16,6 +16,7 @@ dependencies = [
     "qtpy>=2.4.3",
     "scikit-image>=0.26.0",
     "tttrkit",
+    "stackview",
 ]
 
 [project.scripts]
