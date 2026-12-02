@@ -1206,9 +1206,8 @@ class TraceReconstructor:
                 - "photon_count": intensity trace per detector
                 - "markers": marker times (frame start, line start, line stop)
                 If None, both outputs are computed.
-            frame_start_marker_channel, line_start_marker_channel,
-            line_stop_marker_channel (int): Marker input bits, as in
-                ScanConfig.
+            frame_start_marker_channel, line_start_marker_channel, line_stop_marker_channel (int):
+                Marker input bits, as in ScanConfig.
         """
 
         if sync_rate <= 0:

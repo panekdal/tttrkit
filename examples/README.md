@@ -47,3 +47,19 @@ a change. Enable the filter once per clone, from the repository root:
 uv run python -m nbstripout --install --attributes .gitattributes
 git config filter.nbstripout.extrakeys "metadata.kernelspec metadata.language_info.version"
 ```
+
+## Notebooks in the documentation
+
+The documentation shows the notebooks with their outputs, from copies in
+`docs/examples/` that are committed as they are (the filter does not apply
+there). After changing a notebook, update the copies from the repository root:
+
+```sh
+uv run --all-packages --group docs python scripts/sync_docs_notebooks.py --execute
+```
+
+This runs the notebooks with your data and copies them. Without `--execute`,
+it copies the notebooks as last run and saved. The script refuses copies that
+contain anything specific to your machine, such as absolute paths, your user
+name or your data folders, and lists what it found. Fix the notebook and run
+it again. CI checks the copies with `--check`.
