@@ -8,3 +8,12 @@ src/tttrkit/_version.py
 development/
 build/
 .vscode/
+# Real-data samples: configs and fingerprints are tracked, the data is not
+tests/realdata_samples/**/*.ptu
+tests/realdata_samples/corpus_fingerprints/
+*.bak
+# Local settings (data locations), see .env.example
+.env
+# MkDocs build output
+site/
+.cache/

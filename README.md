@@ -1,5 +1,6 @@
 # tttrkit
 
+<!-- --8<-- [start:overview] -->
 **Tools for reading, streaming, and reconstructing images from PicoQuant TTTR data.**
 
 `tttrkit` is a Python toolkit for working with time-tagged time-resolved (TTTR) data acquired with PicoQuant instrumentation. It provides tools to read TTTR data, process it in chunks, and reconstruct images (and more) according to user-defined scanning schemes.
@@ -53,21 +54,46 @@ These utilities are intended to facilitate analysis and visualization of FLIM da
 
 ## Installation
 
-Install the package with:
+Install the package (Python 3.10 or newer) with:
 
 ```bash
 pip install tttrkit
 ```
 
+The plotting helpers in `tttrkit.analysis.visualization` need matplotlib, which the `plot` extra installs:
+
+```bash
+pip install "tttrkit[plot]"
+```
+<!-- --8<-- [end:overview] -->
+
 ## Basic usage
 
-See the example notebooks for basic usage.
+See the example notebooks in [examples/](examples/README.md) for basic usage.
 
 ## Development
 
 Development takes place on GitHub.
 
 For issues, feature requests, and contributions, please use the project's GitHub repository.
+
+The repository is a [uv](https://docs.astral.sh/uv/) workspace with one environment (`.venv`) at its root:
+
+```bash
+uv sync                  # tttrkit and the dev tools (pytest)
+uv run pytest            # run the tests
+uv sync --all-packages   # also the example notebooks (Jupyter, scikit-image, ...)
+```
+
+`uv sync` makes the environment match exactly what it installs, so a plain `uv sync` removes the notebook packages again. Use `uv sync --all-packages` if you work with the notebooks.
+
+The documentation is built with [MkDocs](https://www.mkdocs.org/), from `docs/`, the docstrings and the example notebooks:
+
+```bash
+uv run --group docs mkdocs serve   # preview at http://127.0.0.1:8000
+```
+
+It is published to GitHub Pages when a release is tagged. See [examples/](examples/README.md) for updating the notebooks shown in it.
 
 ## Status
 

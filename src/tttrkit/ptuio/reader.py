@@ -1,38 +1,37 @@
 import numpy as np
+
+from .decoder import T3OverflowCorrector
 from .file import Header
 
+
 class TTTRReader:
+    """Events of a .ptu file, read in chunks.
+
+    Raises on opening a file whose records decode_t3 cannot read (see
+    Header.check_t3).
+    """
+
     def __init__(self, path):
         self.path = path
         self._header = Header(path)  # parse ONCE
+        self._header.check_t3()
         self.offset = self._header.data_offset
         self.bits = self._header.bits_per_record
-        self.dtype = np.uint32 if self.bits == 32 else np.uint64
-        self._pos = self.offset  # current read position, advances on read/iter_chunks
+        self.dtype = np.uint32
 
     @property
     def header(self):
         return self._header
 
-    def reset(self):
-        """Reset the read position back to the start of the data (no re-parsing)."""
-        self._pos = self.offset
+    def iter_events(self, chunk_size=1_000_000):
+        """Yield decoded, overflow-corrected events (``event_dtype``) in
+        chunks of up to ``chunk_size`` records.
 
-    def read(self, count=None):
+        Every call reads from the start of the data, as the overflow
+        correction needs all records before a chunk.
+        """
+        corrector = T3OverflowCorrector()
         with open(self.path, "rb") as f:
-            f.seek(self._pos)
-            data = np.fromfile(f, dtype=self.dtype, count=count)
-            self._pos = f.tell()
-        return data
-
-    def iter_chunks(self, chunk_size=1000000):
-        with open(self.path, "rb") as f:
-            f.seek(self._pos)
-            while True:
-                chunk = np.fromfile(f, dtype=self.dtype, count=chunk_size)
-                if len(chunk) == 0:
-                    break
-                self._pos = f.tell()
-                yield chunk
-
-
+            f.seek(self.offset)
+            while len(records := np.fromfile(f, dtype=self.dtype, count=chunk_size)):
+                yield corrector.correct(records)

@@ -6,15 +6,31 @@ authors = [{ name = "Dalibor Panek" }]
 license = "MIT"
 license-files = ["LICENSE"]
 readme = "README.md"
+requires-python = ">=3.10"
 
 dependencies = [
     "numpy",
+    "scipy",
     "xarray",
 ]
 
 [project.optional-dependencies]
+# tttrkit.analysis.visualization
+plot = [
+    "matplotlib",
+]
+
+# Development only; not published. uv installs it with every `uv sync` / `uv run`.
+[dependency-groups]
 dev = [
+    "matplotlib",
     "pytest",
+]
+docs = [
+    "mkdocs-jupyter>=0.27.0",
+    "mkdocs-material>=9.8.2",
+    "mkdocstrings[python]>=1.0.8",
+    "ruff>=0.17.6",
 ]
 
 [build-system]
@@ -30,5 +46,9 @@ write_to = "src/tttrkit/_version.py"
 [tool.uv.workspace]
 members = [
     "examples",
-    ".",
 ]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+# Test this checkout, regardless of what is installed in the environment
+pythonpath = ["src"]

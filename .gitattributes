@@ -1,0 +1,5 @@
+# Commit notebooks without outputs (one-time setup per clone: see examples/README.md)
+*.ipynb filter=nbstripout
+*.ipynb diff=ipynb
+# The copies shown in the documentation keep their outputs (scripts/sync_docs_notebooks.py)
+docs/examples/*.ipynb -filter

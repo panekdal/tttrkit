@@ -1,10 +1,35 @@
 from collections.abc import Sequence
+import copy
+import warnings
 import numpy as np
 import xarray as xr
 from numpy.typing import NDArray
 
-from .decoder import event_dtype, get_photons, resolve_markers
-from .marker_timing import compute_line_duration
+from .config import (  # noqa: F401 (re-exported for existing imports)
+    DEFAULT_FRAME_START_MARKER_CHANNEL,
+    DEFAULT_LINE_START_MARKER_CHANNEL,
+    DEFAULT_LINE_STOP_MARKER_CHANNEL,
+    DataQualityWarning,
+    FrameSyncWarning,
+    ScanConfig,
+    ScanConfigWarning,
+)
+from .decoder import (
+    DETECTOR_CHANNELS,
+    DTIME_CHANNELS,
+    MARKER_VALUE_LIMIT,
+    check_marker_bit,
+    event_dtype,
+    photon_events,
+    resolve_markers,
+)
+from .diagnostics import (
+    estimate_line_duration,
+    frame_boundary_mismatch,
+    guessed_line_duration_issue,
+    line_duration_issue,
+    within_frame_intervals,
+)
 
 segment_dtype = [
     ("start_nsync", "i8"),
@@ -21,6 +46,17 @@ AVAILABLE_OUTPUTS = [
     "tcspc_histogram",
 ]
 
+# Marker roles in the order resolve_markers returns them; TraceReconstructor
+# names its outputs after them
+MARKER_ROLES = ("frame_start_marker", "line_start_marker", "line_stop_marker")
+
+# Discarded fractions above which a DataQualityWarning is issued. Below
+# them, discarded photons and markers are typically corrupted records
+# (impossible dtime or detector values, coincident marker glitches) and are
+# only counted, in the attrs of the reconstructed Dataset.
+PHOTON_DISCARD_WARN_FRACTION = 1e-3  # of photons inside line windows
+MARKER_DISCARD_WARN_FRACTION = 1e-2  # of all marker events
+
 
 def _build_line_windows(
     line_start_nsyncs: NDArray[np.uint64],
@@ -30,7 +66,6 @@ def _build_line_windows(
     bidirectional: bool,
     line_start_marker_delay: int, # nsync units
     line_stop_marker_delay: int,
-    # laser_sync_rate: float,
 ) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
     """Build photon-acceptance windows for a set of scan lines.
 
@@ -47,47 +82,13 @@ def _build_line_windows(
     return start, stop, reversed_mask
 
 
-# def _adjust_line_bounds(
-#     start: np.ndarray,
-#     stop: np.ndarray,
-#     reversed_flags: np.ndarray,
-#     line_duration: int,
-#     # bidirectional: bool,
-#     # bidirectional_phase_shift: float,
-#     line_start_marker_delay: float,
-#     line_stop_marker_delay: float,
-# ) -> tuple[np.ndarray, np.ndarray]:
-#     """Shift line start/stop bounds by the configured delays and, for
-#     bidirectional scans, the phase shift applied to backward lines.
-
-#     Shared by :class:`ImageReconstructor` and :class:`SegmentReconstructor` so
-#     the phase-shift math only needs fixing in one place.
-#     """
-#     start = np.asarray(start, dtype=np.int64).copy()
-#     stop = np.asarray(stop, dtype=np.int64).copy()
-#     reversed_flags = np.asarray(reversed_flags, dtype=bool)
-
-#     line_start_delay = int(line_start_marker_delay * line_duration)
-#     line_stop_delay = int(line_stop_marker_delay * line_duration)
-
-#     start += line_start_delay
-#     stop += line_stop_delay
-
-#     # if bidirectional:
-#     #     shift = int(bidirectional_phase_shift * line_duration)
-#     #     start[reversed_flags] += shift
-#     #     stop[reversed_flags] += shift
-
-#     return start, stop
-
-
-def _harmonic_correction(t: np.ndarray, laser_duty: float) -> np.ndarray:
+def _harmonic_correction(t: np.ndarray, scan_duty: float) -> np.ndarray:
     y = (
-        np.cos(0.5 * np.pi * (1 - laser_duty))
-        - np.cos(np.pi * laser_duty * t + 0.5 * np.pi * (1 - laser_duty))
-    ) / (np.pi * laser_duty)
+        np.cos(0.5 * np.pi * (1 - scan_duty))
+        - np.cos(np.pi * scan_duty * t + 0.5 * np.pi * (1 - scan_duty))
+    ) / (np.pi * scan_duty)
 
-    I = 2 * np.sin(0.5 * np.pi * laser_duty) / (np.pi * laser_duty)
+    I = 2 * np.sin(0.5 * np.pi * scan_duty) / (np.pi * scan_duty)
     return y / I
 
 
@@ -97,8 +98,8 @@ def _phase_to_pixels(
     segment_stops: np.ndarray,
     pixels: int,
     reversed_flags: np.ndarray,
-    harmonic_scan: bool = False,
-    laser_duty: float = 0.6,
+    harmonic_scan: bool,
+    scan_duty: float | None,
 ) -> np.ndarray:
     """Convert photon nsync values within their line segment to a pixel index,
     flipping backward (reversed) lines.
@@ -109,141 +110,38 @@ def _phase_to_pixels(
         segment_stops - segment_starts
     )
     if harmonic_scan:
-        phase = _harmonic_correction(phase, laser_duty)
+        phase = _harmonic_correction(phase, scan_duty)
     pixel_idx = np.floor(phase * pixels).astype(int)
     return np.where(reversed_flags, pixels - 1 - pixel_idx, pixel_idx)
 
-
-
-class ScanConfig:
-    """Configuration for image reconstruction.
-
-    ``line_start_marker_delay`` and ``line_stop_marker_delay`` are
-    dimensionless fractions of the inferred line duration. A positive start
-    delay begins accepting photons later, while a negative value begins
-    earlier. A positive stop delay accepts photons farther toward the next
-    line, while a negative value ends acceptance earlier. If the two delays
-    differ, the reconstructed line is effectively stretched or compressed in
-    phase.
-    """
-
-    def __init__(
-        self,
-        lines: int = 512,
-        pixels: int = 512,
-        frames: int = 1,
-        max_detector: int = 64,
-        line_accumulations: tuple = (
-            1,
-        ),  
-        bidirectional: bool = False,
-        frame_start_marker_channel: int = 4,
-        line_start_marker_channel: int = 1,
-        line_stop_marker_channel: int = 2,
-        harmonic_scan: bool = False,
-        laser_duty: float = 0.6, # used for harmonic correction
-        line_start_marker_delay: int = 0, # in nsync units
-        line_stop_marker_delay: int = 0,
-        line_duration: int | None = None,
-    ):
-        self.lines = lines
-        self.pixels = pixels
-        self.frames = frames
-        self.max_detector = max_detector
-        self.harmonic_scan = harmonic_scan
-        self.laser_duty = laser_duty
-        self.line_start_marker_delay = line_start_marker_delay
-        self.line_stop_marker_delay = line_stop_marker_delay
-        self.line_duration = line_duration
-
-        # Normalize line_accumulations to tuple
-        if isinstance(line_accumulations, int):
-            self.line_accumulations = (line_accumulations,)
-        else:
-            self.line_accumulations = tuple(line_accumulations)
-
-        self.num_sequences = len(self.line_accumulations)
-        self.bidirectional = bidirectional
-        self._total_accumulations = sum(self.line_accumulations)
-
-        self.frame_start_marker_channel = self._validate_marker_mask(
-            frame_start_marker_channel, "frame_start_marker_channel"
-        )
-        self.line_start_marker_channel = self._validate_marker_mask(
-            line_start_marker_channel, "line_start_marker_channel"
-        )
-        self.line_stop_marker_channel = self._validate_marker_mask(
-            line_stop_marker_channel, "line_stop_marker_channel"
-        )
-
-    @staticmethod
-    def _validate_marker_mask(marker_mask: int, name: str) -> int:
-        """Validate one physical marker-input bit used for a scan role."""
-        if not isinstance(marker_mask, (int, np.integer)):
-            raise TypeError(f"{name} must be an integer marker bit")
-        if marker_mask not in (1, 2, 4, 8):
-            raise ValueError(f"{name} must be one of 1, 2, 4, or 8")
-        return int(marker_mask)
-
-
-    def to_dict(self):
-        return {
-            "lines": self.lines,
-            "pixels": self.pixels,
-            "frames": self.frames,
-            "max_detector": self.max_detector,
-            "line_accumulations": self.line_accumulations,
-            "bidirectional": self.bidirectional,
-            "frame_start_marker_channel": self.frame_start_marker_channel,
-            "line_start_marker_channel": self.line_start_marker_channel,
-            "line_stop_marker_channel": self.line_stop_marker_channel,
-            "harmonic_scan": self.harmonic_scan,
-            "laser_duty": self.laser_duty,
-            "line_start_marker_delay": self.line_start_marker_delay,
-            "line_stop_marker_delay": self.line_stop_marker_delay,
-            "harmonic_scan": self.harmonic_scan,
-            "line_duration": self.line_duration,
-        }
-
-    @classmethod
-    def from_dict(cls, data):
-        return cls(
-            lines=data.get("lines", 512),
-            pixels=data.get("pixels", 512),
-            frames=data.get("frames", 1),
-            max_detector=data.get("max_detector", 64),
-            line_accumulations=data.get("line_accumulations", (1,)),
-            bidirectional=data.get("bidirectional", False),
-            frame_start_marker_channel=data.get("frame_start_marker_channel", 4),
-            line_start_marker_channel=data.get("line_start_marker_channel", 1),
-            line_stop_marker_channel=data.get("line_stop_marker_channel", 2),
-            harmonic_scan=data.get("harmonic_scan", False),
-            laser_duty=data.get("laser_duty", 0.6),
-            line_start_marker_delay=data.get("line_start_marker_delay", 0),
-            line_stop_marker_delay=data.get("line_stop_marker_delay", 0),
-            line_duration=data.get("line_duration", None),
-        )
-
-    def __repr__(self):
-        return f"ScanConfig({self.to_dict()})"
 
 
 class ImageReconstructor:
     def __init__(
         self,
         config: ScanConfig,
+        *,
+        sync_rate: float,
+        tcspc_resolution: float,
         roi_mask: np.ndarray | None = None,
         outputs: Sequence[str] | None = None,
-        laser_sync_rate: float = 40e6,
-        tcspc_channels: int = 2**15,
-        tcspc_bin_factor: int = 1,
-        tcspc_resolution: float = 5e-12,
+        sync_periods: float = 1.05,
     ):
         """
         Initialize an image reconstructor.
 
         Parameters:
-            config (ScanConfig): Scan configuration object.
+            config (ScanConfig): Scan configuration object. It is copied:
+                changing it afterwards does not affect this reconstructor.
+
+            sync_rate (float): Sync rate in Hz (``reader.header.sync_rate``),
+                usually the laser repetition rate. With tcspc_resolution it
+                gives the angular frequency of the phasor.
+
+            tcspc_resolution (float): Raw TCSPC resolution in seconds per
+                dtime channel (``reader.header.tcspc_resolution``). The unit
+                of dtime, of mean_arrival_time and of the tcspc_histogram
+                bins; reported as-is in the output.
 
             roi_mask (ndarray, optional): Binary mask of shape (lines, pixels)
                 to restrict processing to specific regions.
@@ -256,51 +154,57 @@ class ImageReconstructor:
                 - "tcspc_histogram"
                 If None, all outputs are computed.
 
-            laser_sync_rate (float): Laser sync (repetition) rate in Hz,
-                used together with tcspc_resolution to compute the angular
-                frequency for phasor computation. Default: 40e6 (40 MHz).
-
-            tcspc_channels (int): Number of time bins for TCSPC histogram.
-                Cannot exceed 2**15, since dtime has 15-bit resolution.
-
-            tcspc_bin_factor (int): Number of raw TCSPC channels to combine
-                into a single histogram bin (e.g. 4 combines every 4 channels
-                into 1), reducing resolution but also memory and noise for
-                over-resolved acquisitions. Only affects tcspc_histogram;
-                mean_arrival_time and phasor keep full raw dtime resolution.
-                If it does not evenly divide tcspc_channels, tcspc_channels
-                is rounded up to the nearest multiple. Default: 1 (no binning).
-
-            tcspc_resolution (float): Raw TCSPC resolution in seconds per
-                dtime channel (i.e. the file's MeasDesc_Resolution). Reported
-                as-is in the output; used with tcspc_bin_factor to derive the
-                binned tcspc_histogram_resolution. Default: 5e-12 (5 ps).
+            sync_periods (float): Sync periods covered by the TCSPC
+                channels kept: tcspc_channels = ceil(sync_periods / (sync_rate
+                * tcspc_resolution)), at most 2**15 (dtime has 15-bit
+                resolution); the histogram has tcspc_channels bins. Photons
+                with dtime >= tcspc_channels are discarded (with a
+                DataQualityWarning if many; photons_per_sync_period shows
+                where their dtimes lie). The default 1.05 keeps photons
+                slightly past one period, as some setups record. Use d (plus
+                the margin) for a sync divider d the hardware did not fold;
+                a large value keeps every photon.
         """
 
         if not isinstance(config, ScanConfig):
             raise TypeError("ImageReconstructor requires a ScanConfig object")
-        if not isinstance(tcspc_bin_factor, (int, np.integer)) or tcspc_bin_factor < 1:
-            raise ValueError("tcspc_bin_factor must be a positive integer")
-        max_tcspc_channels = 2**15  # dtime has 15-bit resolution
-        if tcspc_channels > max_tcspc_channels:
+        if config.line_duration is None:
             raise ValueError(
-                f"tcspc_channels cannot exceed {max_tcspc_channels} "
-                "(dtime has 15-bit resolution)"
+                "ScanConfig.line_duration is not set. Run "
+                "tttrkit.ptuio.prescan_first_frame(reader, config) "
+                "first: it estimates the line duration from the first frame "
+                "of the data and fills it in. Or set it explicitly, or use "
+                "tttrkit.ptuio.reconstruct_image(reader, config), which "
+                "runs the pre-scan itself."
             )
-        # Round up to the nearest multiple of tcspc_bin_factor
-        tcspc_channels = int(
-            np.ceil(tcspc_channels / tcspc_bin_factor) * tcspc_bin_factor
-        )
-        self.config = config
+        if config.line_duration <= 0:
+            raise ValueError(
+                f"ScanConfig.line_duration must be positive, got "
+                f"{config.line_duration}"
+            )
+        config.check_harmonic_scan()
+        if sync_rate <= 0 or tcspc_resolution <= 0:
+            raise ValueError(
+                "sync_rate and tcspc_resolution must be positive"
+            )
+        if sync_periods <= 0:
+            raise ValueError(f"sync_periods must be positive, got {sync_periods}")
+        # Rounded first, so that float noise cannot add a channel
+        channels = np.ceil(round(sync_periods / (sync_rate * tcspc_resolution), 6))
+        tcspc_channels = min(int(channels), DTIME_CHANNELS)
+        # A copy: the output arrays and the frame sync state are built for
+        # this config, so later changes to the caller's config must not
+        # reach a running reconstruction. Reconstruct again for a new one.
+        self.config = copy.deepcopy(config)
         self.shape = (
             config.frames,
-            config.lines * config._total_accumulations,
+            config.lines_per_frame,
             config.pixels,
-            config.max_detector,
+            config.max_detector_channels,
         )
         # Maps a raw (pre-split) line index to its sequence index
         self._sequence_pattern = np.repeat(
-            np.arange(len(config.line_accumulations)), config.line_accumulations
+            np.arange(config.num_sequences), config.line_accumulations
         )
         self.active_detectors = set()
 
@@ -317,12 +221,13 @@ class ImageReconstructor:
         self.requested_outputs = set(outputs)
         self._resolve_dependencies()
 
+        self.sync_periods = sync_periods
         self.tcspc_channels = tcspc_channels
-        self.tcspc_bin_factor = tcspc_bin_factor
-        self.tcspc_hist_channels = tcspc_channels // tcspc_bin_factor
-        self.tcspc_resolution = tcspc_resolution * tcspc_bin_factor
-        self.omega = 2 * np.pi * laser_sync_rate * self.tcspc_resolution
-        self.laser_sync_rate = laser_sync_rate
+        # Raw dtime channel width, also the width of a histogram bin
+        self.tcspc_resolution = tcspc_resolution
+        # Phase per raw dtime channel: phasors are computed from raw dtimes
+        self.omega = 2 * np.pi * sync_rate * self.tcspc_resolution
+        self.sync_rate = sync_rate
 
         # Initialize output arrays
         if "arrival_sum" in self._required:
@@ -335,85 +240,154 @@ class ImageReconstructor:
             self.tcspc_hist = np.zeros(
                 (
                     self.config.frames,
-                    len(self.config.line_accumulations),
-                    self.config.max_detector,
-                    self.tcspc_hist_channels,
+                    self.config.num_sequences,
+                    self.config.max_detector_channels,
+                    self.tcspc_channels,
                 ),
                 dtype=np.uint64,
             )  # existing shape logic
 
-        # Rolling context
-        self._partial_start_nsync = (
-            None  # stores unmatched marker from previous chunk
-        )
-        self._current_line_idx = 0
-        self._current_frame_idx = 0  # current frame index
+        # Line assembly. A line is turned into a segment (and its photons
+        # binned) only once the frame markers that could move or discard it
+        # have been seen, i.e. when `_lookahead` later line starts are known.
+        # Until then its start stays in `_open_starts`.
+        self._open_starts = np.empty((0,), dtype=np.int64)
+        # Global index (0, 1, 2, ...) of _open_starts[0]
+        self._line_count = 0
+        # Photons that may belong to open lines or to lines still to come
         self._pending_photons = np.empty((0,), dtype=event_dtype)
-        self._frame_marker_nsyncs = np.empty((0,), dtype=np.uint64)
- 
+        self._lookahead = (
+            config.frame_sync_tolerance_lines
+            if config.frame_sync == "resync"
+            else 0
+        )
+
+        # Frame sync: line k maps to (k - offset) // lines_per_frame, where
+        # offset = _offset_values[i] for the last i with _offset_breaks[i] <= k.
+        # Offsets change only on a resync.
+        self._offset_breaks = np.zeros(1, dtype=np.int64)
+        self._offset_values = np.zeros(1, dtype=np.int64)
+        # [lo, hi) global line ranges that overran a frame (found on resync)
+        self._excess_lines = []
+        self._pending_frame_nsyncs = np.empty((0,), dtype=np.int64)
+        # One dict per evaluated frame marker: nsync, lines_before, frame,
+        # mismatch (lines off the nearest frame boundary), action
+        self.frame_sync_events = []
+
+        # Line duration in nsync units
+        self.line_duration = int(config.line_duration)
+
         self._finished = False  # flag: stop processing when max frames reached
 
-        # self.stop_marker_phase = None
-        # self._stop_phase_computed = False
-        # self.line_duration = 0
-        # self.line_duration = 
+        # Data-quality accounting, reported in the Dataset attrs and, above
+        # the thresholds, as DataQualityWarning
+        self._photons_in_lines = 0  # photons inside a line window
+        self._tcspc_overflow = 0  # ... discarded: dtime >= tcspc_channels
+        self._detector_overflow = np.zeros(DETECTOR_CHANNELS, dtype=np.int64)  # by channel
+        self._markers_total = 0
+        self._markers_unconfigured = {}  # marker value -> count
+        self._data_beyond_frames = False
 
         # ROI for masking
         self._roi_mask_stretched = None
         if roi_mask is not None:
             self._roi_mask_stretched = self._stretch_roi_mask(roi_mask)
-        
- 
+
     def update(self, events: np.ndarray):
         if self._finished:
             return
-        
+
         if events.dtype != event_dtype:
             raise TypeError(
                 f"Expected events with dtype {event_dtype}, got {events.dtype}"
             )
 
-        # Filter non-marker photons
+        self._process(events)
+
+    def _process(self, events: np.ndarray) -> None:
+        if len(events) == 0:
+            return
+        last_nsync = int(events["nsync"][-1])
+        self._count_markers(events)
         if len(self._pending_photons) > 0:
             events = np.concatenate([self._pending_photons, events])
             self._pending_photons = np.empty((0,), dtype=events.dtype)
 
-        photons = get_photons(events)
+        photons = photon_events(events)
+        frame_markers, start_markers, _ = self._resolve_markers(events)
 
-        frame_markers, start_markers, stop_markers = resolve_markers(
+        if self.config.frame_sync != "count":
+            self._pending_frame_nsyncs = np.append(
+                self._pending_frame_nsyncs,
+                frame_markers["nsync"].astype(np.int64),
+            )
+
+        line_segments = self._build_line_segments(
+            start_markers["nsync"].astype(np.int64)
+        )
+
+        # Photons from the first open line on wait for later chunks
+        carry = self._carry_mask(photons["nsync"], last_nsync)
+        self._pending_photons = photons[carry]
+        self._assign_photons_to_segments(photons[~carry], line_segments)
+
+    def _count_markers(self, events: np.ndarray) -> None:
+        """Count markers, and those resolve_markers discards as glitches."""
+        channels = events["channel"][
+            (events["special"] != 0) & (events["channel"] < MARKER_VALUE_LIMIT)
+        ]
+        self._markers_total += len(channels)
+        configured = (
+            self.config.frame_start_marker_channel
+            | self.config.line_start_marker_channel
+            | self.config.line_stop_marker_channel
+        )
+        unconfigured_bits = np.uint8(0xFF ^ configured)
+        values, counts = np.unique(
+            channels[(channels & unconfigured_bits) != 0], return_counts=True
+        )
+        for v, n in zip(values.tolist(), counts.tolist()):
+            self._markers_unconfigured[v] = self._markers_unconfigured.get(v, 0) + n
+
+    def _resolve_markers(self, events: np.ndarray):
+        return resolve_markers(
             events,
             self.config.frame_start_marker_channel,
             self.config.line_start_marker_channel,
             self.config.line_stop_marker_channel,
         )
-        if len(start_markers) == 0:
-            # No line start markers → nothing to assemble this round
-            return
 
-        # if not self._stop_phase_computed:
-        #     self._compute_stop_phase(
-        #         frame_markers["nsync"],
-        #         start_markers["nsync"], stop_markers["nsync"]
-        #     )
+    def _carry_mask(self, nsync: np.ndarray, last_nsync: int) -> np.ndarray:
+        """Photons that may belong to an open line or to a later line.
 
-        if self.config.line_duration is None:
-            _, self.config.line_duration = compute_line_duration(
-                frame_markers["nsync"],
-                start_markers["nsync"], 
-                stop_markers["nsync"],
-            )
-
-        line_segments = self._build_line_segments(frame_markers, start_markers)
-
-        self._assign_photons_to_segments(photons, line_segments)
+        All other photons can only belong to lines already turned into
+        segments. Photons between the end of the last open line and the end
+        of the chunk belong to no line and are dropped, which bounds the
+        carry-over when the stream has no line markers for a while.
+        """
+        n = nsync.astype(np.int64)
+        start_delay = self.config.line_start_marker_delay
+        # A later line starts after last_nsync; with a negative start delay
+        # it accepts photons from before its marker
+        later = n >= last_nsync + min(start_delay, 0)
+        if len(self._open_starts) == 0:
+            return later
+        first = self._open_starts[0] + start_delay
+        end = (
+            self._open_starts[-1]
+            + self.line_duration
+            + self.config.line_stop_marker_delay
+        )
+        return (n >= first) & ((n < end) | later)
 
     def finalize(self):
-        if self._partial_start_nsync is not None:
-            self._flush_final_line()
+        self._finalize_frame_sync()
+        self._flush_open_lines()
 
         data = {}
         active_detectors = sorted(self.active_detectors)
-        channels = max(active_detectors) + 1
+        # A file without binned photons yields empty images, not an error
+        channels = max(active_detectors, default=0) + 1
 
         data["tcspc_resolution"] = ((), self.tcspc_resolution)
         data["omega"] = ((), self.omega)
@@ -429,16 +403,16 @@ class ImageReconstructor:
             photon_count = np.zeros(
                 shape=(
                     self.config.frames,
-                    len(self.config.line_accumulations),
+                    self.config.num_sequences,
                     self.config.lines,
                     self.config.pixels,
-                    max(self.active_detectors) + 1,
+                    channels,
                 ),
                 dtype=np.uint32,
             )
 
             pattern = np.repeat(
-                np.arange(len(self.config.line_accumulations)),
+                np.arange(self.config.num_sequences),
                 self.config.line_accumulations,
             )
 
@@ -459,7 +433,7 @@ class ImageReconstructor:
 
         if "photon_count" in self._required:
 
-            for accu_idx in range(len(self.config.line_accumulations)):
+            for accu_idx in range(self.config.num_sequences):
                 seq_line_idx = np.where(sequence_pattern == accu_idx)[0]
                 accum = self.config.line_accumulations[accu_idx]
                 for f in range(self.config.frames):
@@ -520,7 +494,6 @@ class ImageReconstructor:
                 norm_phasor = np.true_divide(
                     phasor_sum, photon_count, dtype=np.complex64
                 )
-                # norm_phasor[photon_count == 0] = 0
                 norm_phasor[photon_count == 0] = np.nan + 1j * np.nan
 
             g = np.real(norm_phasor)
@@ -536,11 +509,12 @@ class ImageReconstructor:
 
         all_coords = {
             "frame": np.arange(self.config.frames),
-            "sequence": np.arange(len(self.config.line_accumulations)),
+            "sequence": np.arange(self.config.num_sequences),
             "line": np.arange(self.config.lines),
             "pixel": np.arange(self.config.pixels),
             "channel": np.arange(channels),
-            "tcspc_time": np.arange(self.tcspc_hist_channels) * self.tcspc_resolution,
+            "tcspc_time": np.arange(self.tcspc_channels)
+            * self.tcspc_resolution,
         }
 
         # Determine used dimensions
@@ -554,7 +528,85 @@ class ImageReconstructor:
 
         print("Reconstruction finished.")
 
-        return xr.Dataset(data, coords=coords)
+        attrs = {"line_duration": self.line_duration, **self._data_quality()}
+        return xr.Dataset(data, coords=coords, attrs=attrs)
+
+    def _data_quality(self) -> dict:
+        """Warn about significant losses; return counts for Dataset.attrs.
+
+        Attrs (plain integers, so the Dataset stays serialisable):
+            photons_in_lines            photons inside a line window
+            photons_discarded_tcspc     ... of which dtime >= tcspc_channels
+            photons_discarded_detector  ... of which channel >= max_detector_channels
+            markers_total               marker events read
+            markers_discarded           ... combining configured and
+                                        unconfigured inputs (glitches)
+            frame_markers_off_boundary  frame markers not on a frame boundary
+            data_beyond_frames          1 if complete lines followed the
+                                        last configured frame (reading
+                                        stopped; also warned)
+        """
+        in_lines = self._photons_in_lines
+        tcspc = self._tcspc_overflow
+        detector = int(self._detector_overflow.sum())
+        unconfigured = sum(self._markers_unconfigured.values())
+
+        if in_lines and tcspc > PHOTON_DISCARD_WARN_FRACTION * in_lines:
+            warnings.warn(
+                f"{tcspc} of {in_lines} photons ({tcspc / in_lines:.2%}) have "
+                f"a TCSPC channel >= tcspc_channels={self.tcspc_channels} and "
+                f"were discarded (sync_periods={self.sync_periods}). "
+                f"tttrkit.ptuio.photons_per_sync_period(reader) shows where "
+                f"the TCSPC channels of the photons lie.",
+                DataQualityWarning,
+                stacklevel=3,
+            )
+        busy = {
+            int(ch): int(n)
+            for ch, n in enumerate(self._detector_overflow)
+            if n > PHOTON_DISCARD_WARN_FRACTION * in_lines
+        }
+        if in_lines and busy:
+            warnings.warn(
+                f"Detector channel(s) {busy} (photons) are >= "
+                f"max_detector_channels={self.config.max_detector_channels} and were "
+                f"discarded; max_detector_channels is likely too small.",
+                DataQualityWarning,
+                stacklevel=3,
+            )
+        if unconfigured > MARKER_DISCARD_WARN_FRACTION * self._markers_total:
+            warnings.warn(
+                f"{unconfigured} of {self._markers_total} markers combine a "
+                f"configured input with an unconfigured one "
+                f"{dict(sorted(self._markers_unconfigured.items()))} "
+                f"(value: count) and were discarded; check the marker "
+                f"channels in ScanConfig.",
+                DataQualityWarning,
+                stacklevel=3,
+            )
+        if self._data_beyond_frames:
+            # Complete lines (line start markers), not photons trailing the
+            # last line
+            warnings.warn(
+                f"Line start markers continue after the "
+                f"{self.config.frames} configured frame(s); reading stopped "
+                f"there. Increase ScanConfig.frames if the data holds more "
+                f"frames.",
+                DataQualityWarning,
+                stacklevel=3,
+            )
+
+        return {
+            "photons_in_lines": in_lines,
+            "photons_discarded_tcspc": tcspc,
+            "photons_discarded_detector": detector,
+            "markers_total": self._markers_total,
+            "markers_discarded": unconfigured,
+            "frame_markers_off_boundary": sum(
+                e["action"] != "ok" for e in self.frame_sync_events
+            ),
+            "data_beyond_frames": int(self._data_beyond_frames),
+        }
 
     def _resolve_dependencies(self):
         required = set()
@@ -570,13 +622,6 @@ class ImageReconstructor:
 
         self._required = required
 
-    @property
-    def required_outputs(self):
-        return list(self.requested_outputs)
-
-    def get_available_outputs(self):
-        return list(self.requested_outputs)
-
     def _stretch_roi_mask(self, base_mask: np.ndarray) -> np.ndarray:
         if base_mask.shape != (self.config.lines, self.config.pixels):
             raise ValueError(
@@ -587,7 +632,7 @@ class ImageReconstructor:
         stretched_mask = np.zeros(
             (
                 self.config.frames,
-                self.config.lines * self.config._total_accumulations,
+                self.config.lines_per_frame,
                 self.config.pixels,
             ),
             dtype=bool,
@@ -595,79 +640,69 @@ class ImageReconstructor:
 
         for f_idx in range(self.config.frames):
             stretched_mask[f_idx, :, :] = np.repeat(
-                base_mask, repeats=self.config._total_accumulations, axis=0
+                base_mask, repeats=self.config.total_accumulations, axis=0
             )
 
         return stretched_mask
        
-    def _build_line_segments(
-        self,
-        frame_markers: np.ndarray,
-        start_markers: np.ndarray,
-    ) -> np.ndarray:
+    def _build_line_segments(self, start_nsyncs: np.ndarray) -> np.ndarray:
+        """Turn line starts into segments, keeping the newest ones open.
 
+        The last line start always stays open (its photons may still be
+        arriving); in "resync" mode `_lookahead` more stay open, so that a
+        frame marker can still discard lines that overran a frame.
+        """
         if self._finished:
             return np.empty(0, dtype=segment_dtype)
 
-        frame_nsyncs = frame_markers["nsync"]
-        start_nsyncs = start_markers["nsync"]
-
-        self._frame_marker_nsyncs = np.append(
-            self._frame_marker_nsyncs, frame_nsyncs, axis=0
-        )
-
-        if self._partial_start_nsync is not None:
-            start_nsyncs = np.insert(
-                start_nsyncs, 0, self._partial_start_nsync
-            )
-            self._partial_start_nsync = None
-
-        self._partial_start_nsync = start_nsyncs[-1]
-
-        start = start_nsyncs[:-1].astype(np.int64)
-        # stop = start + self.config.line_duration
-
-        if len(start) == 0:
+        starts = np.concatenate([self._open_starts, start_nsyncs])
+        if len(starts) == 0:
             return np.empty(0, dtype=segment_dtype)
+        # starts[0] has global line index self._line_count
+        first_line = self._line_count
 
-        # Assign frames vectorized
-        frame_idx = (
-            np.searchsorted(self._frame_marker_nsyncs, start, side="right") - 1
+        # All line starts preceding these frame markers are known now, so
+        # they can be checked (and resync offsets set) before lines are binned
+        self._process_frame_markers(starts, first_line)
+
+        n_build = max(len(starts) - 1 - self._lookahead, 0)
+        self._open_starts = starts[n_build:]
+        if n_build == 0:
+            return np.empty(0, dtype=segment_dtype)
+        self._line_count += n_build
+        segments = self._make_segments(
+            starts[:n_build], first_line + np.arange(n_build, dtype=np.int64)
         )
-
-        # Clip to requested frame count
-        valid = frame_idx < self.config.frames
-        if not np.any(valid):
+        if len(segments) and segments["frame_idx"][-1] >= self.config.frames:
+            # Frame index never decreases: every later line is out of range too
             self._finished = True
-            return np.empty(0, dtype=segment_dtype)
+            self._data_beyond_frames = True
+        return segments[segments["frame_idx"] < self.config.frames]
 
-        start = start[valid]
-        # stop = stop[valid]
-        frame_idx = frame_idx[valid]
+    def _make_segments(
+        self, start: np.ndarray, global_line: np.ndarray
+    ) -> np.ndarray:
+        """Build segments from line start nsyncs and their global indices.
+
+        Lines mapping before frame 0 and lines that overran a frame are
+        dropped; lines at or beyond config.frames are kept so the caller can
+        detect the end of the range.
+        """
+        frame_idx, line_idx = self._frame_and_line(global_line)
+        keep = frame_idx >= 0
+        for lo, hi in self._excess_lines:
+            keep &= (global_line < lo) | (global_line >= hi)
+        frame_idx = frame_idx[keep]
+        line_idx = line_idx[keep]
 
         # If bidirectional: even=forward, odd=reversed
-        _, inverse, counts = np.unique(
-            frame_idx, return_inverse=True, return_counts=True
-        )
-        cumsum = np.cumsum(np.r_[0, counts[:-1]])
-        line_idx = np.arange(len(frame_idx)) - cumsum[inverse]
-
-        if frame_idx[0] == self._current_frame_idx:
-            line_idx[
-                frame_idx == self._current_frame_idx
-            ] += self._current_line_idx
-
-        self._current_frame_idx = frame_idx[-1]
-        self._current_line_idx = line_idx[-1] + 1
-
         start, stop, reversed_mask = _build_line_windows(
-            start,
-            line_duration=self.config.line_duration,
+            start[keep],
+            line_duration=self.line_duration,
             line_idx=line_idx,
             bidirectional=self.config.bidirectional,
             line_start_marker_delay=self.config.line_start_marker_delay,
             line_stop_marker_delay=self.config.line_stop_marker_delay,
-            # laser_sync_rate=self.laser_sync_rate,
         )
 
         result = np.empty(len(start), dtype=segment_dtype)
@@ -676,37 +711,131 @@ class ImageReconstructor:
         result["frame_idx"] = frame_idx
         result["line_idx"] = line_idx
         result["reversed"] = reversed_mask
-
-        if not len(result):
-            self._finished = True
-
         return result
 
-    # def _adjust_line_bounds(
-    #     self,
-    #     start: np.ndarray,
-    #     stop: np.ndarray,
-    # #     reversed_flags: np.ndarray,
-    # ) -> tuple[np.ndarray, np.ndarray]:
-    #     start = np.asarray(start, dtype=np.int64).copy()
-    #     stop = np.asarray(stop, dtype=np.int64).copy()
-    #     # reversed_flags = np.asarray(reversed_flags, dtype=bool)
+    # ------------------------------------------------------------------
+    # Frame sync
+    # ------------------------------------------------------------------
+    def _line_offset(self, global_line):
+        pos = np.searchsorted(self._offset_breaks, global_line, side="right") - 1
+        return self._offset_values[pos]
 
-    #     line_start_delay = int(self.config.line_start_marker_delay * line_duration)
-    #     line_stop_delay = int(self.config.line_stop_marker_delay * line_duration)
+    def _frame_and_line(self, global_line):
+        """Map global line indices to (frame, line within frame)."""
+        rel = global_line - self._line_offset(global_line)
+        return np.divmod(rel, self.config.lines_per_frame)
 
-    #     start += line_start_delay
-    #     stop += line_stop_delay
-    #     return start, stop
+    def _process_frame_markers(
+        self, start_nsyncs: np.ndarray, first_line: int
+    ) -> None:
+        """Check pending frame markers that precede the last known line start."""
+        if len(self._pending_frame_nsyncs) == 0:
+            return
+        pending = np.sort(self._pending_frame_nsyncs)
+        ready = pending[pending <= start_nsyncs[-1]]
+        self._pending_frame_nsyncs = pending[pending > start_nsyncs[-1]]
+        # A marker coinciding with a line start precedes that line
+        lines_before = first_line + np.searchsorted(
+            start_nsyncs, ready, side="left"
+        )
+        for nsync, n in zip(ready, lines_before):
+            self._check_frame_marker(int(nsync), int(n))
 
-    #     return _adjust_line_bounds(
-    #         start,
-    #         stop,
-    #         reversed_flags,
-    #         self.line_duration,
-    #         self.config.line_start_marker_delay,
-    #         self.config.line_stop_marker_delay,
-        # )
+    def _check_frame_marker(self, nsync: int, lines_before: int) -> None:
+        """Compare one frame marker with the frame boundary nearest to it."""
+        lines_per_frame = self.config.lines_per_frame
+        rel = lines_before - int(self._line_offset(lines_before))
+        frame, mismatch = frame_boundary_mismatch(rel, lines_per_frame)
+        if frame > self.config.frames:
+            return  # beyond the reconstructed range
+
+        if mismatch == 0:
+            action = "ok"
+        elif self.config.frame_sync == "resync" and (
+            abs(mismatch) <= self.config.frame_sync_tolerance_lines
+        ):
+            # The line right after this marker becomes line 0 of `frame`
+            action = "resync"
+            self._offset_breaks = np.append(self._offset_breaks, lines_before)
+            self._offset_values = np.append(
+                self._offset_values, lines_before - frame * lines_per_frame
+            )
+            if mismatch > 0:
+                # Lines past the end of the previous frame belong nowhere.
+                # They are still open thanks to the lookahead.
+                self._excess_lines.append((lines_before - mismatch, lines_before))
+        elif self.config.frame_sync == "resync":
+            action = "ignored"
+        else:
+            action = "reported"
+
+        first_problem = action != "ok" and all(
+            e["action"] == "ok" for e in self.frame_sync_events
+        )
+        self.frame_sync_events.append(
+            {
+                "nsync": nsync,
+                "lines_before": lines_before,
+                "frame": frame,
+                "mismatch": mismatch,
+                "action": action,
+            }
+        )
+        if first_problem:
+            warnings.warn(
+                f"Frame marker at nsync {nsync} is {mismatch:+d} line(s) off "
+                f"the boundary of frame {frame} (expected {lines_per_frame} "
+                f"line start markers per frame = lines x accumulations); "
+                f"action: {action}. Likely causes: a dropped or spurious line "
+                f"marker, a frame marker glitch, or wrong 'lines' / "
+                f"'line_accumulations'. All markers are listed in "
+                f"ImageReconstructor.frame_sync_events.",
+                FrameSyncWarning,
+                stacklevel=4,
+            )
+
+    def _finalize_frame_sync(self) -> None:
+        """Check remaining frame markers and the total line count."""
+        lines_seen = self._line_count + len(self._open_starts)
+        if not self._finished and lines_seen > 0:
+            # Markers after the last line start (e.g. Leica end-of-frame)
+            for nsync in np.sort(self._pending_frame_nsyncs):
+                self._check_frame_marker(int(nsync), lines_seen)
+        # If reading stopped early, later markers cannot be placed
+        self._pending_frame_nsyncs = np.empty((0,), dtype=np.int64)
+
+        if self.config.frame_sync != "count":
+            if not self.frame_sync_events:
+                warnings.warn(
+                    "No frame markers found on channel "
+                    f"{self.config.frame_start_marker_channel}; frames were "
+                    "assigned by line counting only. Set frame_sync='count' "
+                    "to silence this.",
+                    FrameSyncWarning,
+                    stacklevel=3,
+                )
+            off = [e["action"] for e in self.frame_sync_events if e["action"] != "ok"]
+            if len(off) > 1:
+                counts = {a: off.count(a) for a in sorted(set(off))}
+                warnings.warn(
+                    f"{len(off)} of {len(self.frame_sync_events)} frame "
+                    f"markers were off a frame boundary {counts}.",
+                    FrameSyncWarning,
+                    stacklevel=3,
+                )
+
+        if not self._finished:
+            expected = self.config.frames * self.config.lines_per_frame
+            lines_used = lines_seen - int(self._line_offset(lines_seen))
+            if lines_used < expected:
+                warnings.warn(
+                    f"Only {lines_used} of the {expected} line start markers "
+                    f"expected for {self.config.frames} frame(s) x "
+                    f"{self.config.lines_per_frame} lines were found; the "
+                    f"remaining lines are empty.",
+                    FrameSyncWarning,
+                    stacklevel=3,
+                )
 
     def _assign_photons_to_segments(
         self, photons: np.ndarray, segments: np.ndarray
@@ -725,23 +854,24 @@ class ImageReconstructor:
             np.searchsorted(segment_starts, photons["nsync"], side="right") - 1
         )
 
-        if photons["dtime"].max() >= self.tcspc_channels:
-            print(
-                f"\033[91mWarning: TCSPC channel overflow detected. Max channel: {photons['dtime'].max()}\033[0m"
-            )
-
-        if photons["channel"].max() >= self.config.max_detector:
-            print(
-                f"\033[91mWarning: Channel overflow detected. Max channel: {photons['channel'].max()}\033[0m"
-            )
-
-        valid = (
-            (segment_index >= 0)
-            & (segment_index < len(segment_starts))
-            & (photons["nsync"] < segment_ends[segment_index])
-            & (photons["dtime"] < self.tcspc_channels)
-            & (photons["channel"] < self.config.max_detector)
+        in_line = (segment_index >= 0) & (segment_index < len(segment_starts))
+        in_line[in_line] &= (
+            photons["nsync"][in_line] < segment_ends[segment_index[in_line]]
         )
+        # Photons in a line window that cannot be binned are counted, so
+        # that losses are reported once at finalize
+        tcspc_overflow = in_line & (photons["dtime"] >= self.tcspc_channels)
+        detector_overflow = in_line & (
+            photons["channel"] >= self.config.max_detector_channels
+        )
+        self._photons_in_lines += int(np.count_nonzero(in_line))
+        self._tcspc_overflow += int(np.count_nonzero(tcspc_overflow))
+        if detector_overflow.any():
+            self._detector_overflow += np.bincount(
+                photons["channel"][detector_overflow], minlength=DETECTOR_CHANNELS
+            )[:DETECTOR_CHANNELS]
+
+        valid = in_line & ~tcspc_overflow & ~detector_overflow
 
         if np.count_nonzero(valid) == 0:
             return
@@ -760,7 +890,7 @@ class ImageReconstructor:
             self.config.pixels,
             reversed_flags,
             harmonic_scan=self.config.harmonic_scan,
-            laser_duty=self.config.laser_duty,
+            scan_duty=self.config.scan_duty,
         )
 
         valid_pixels = (pixels >= 0) & (pixels < self.config.pixels)
@@ -792,23 +922,15 @@ class ImageReconstructor:
             )
 
         if "tcspc_hist" in self._required:
-            # Only the histogram is binned; arrival time/phasor keep raw resolution
-            hist_dtimes = (
-                dtimes // self.tcspc_bin_factor
-                if self.tcspc_bin_factor > 1
-                else dtimes
-            )
             sequence = self._sequence_pattern[
                 lines % len(self._sequence_pattern)
             ]
             np.add.at(
                 self.tcspc_hist,
-                (frames, sequence, channels, hist_dtimes),
+                (frames, sequence, channels, dtimes),
                 1,
             )
 
-        pending_photons_mask = photons["nsync"] >= segment_ends[-1]
-        self._pending_photons = photons[pending_photons_mask]
         self.active_detectors.update(np.unique(channels))
 
     def _reshape_and_sum(
@@ -818,61 +940,21 @@ class ImageReconstructor:
         reshaped = sliced.reshape(lines, accum, pixels, channels)
         return reshaped.sum(axis=1)
 
-    def _flush_final_line(self):
-
-        final_start = np.array([self._partial_start_nsync], dtype=np.int64)
-        final_stop = final_start + self.config.line_duration
-        final_reversed = np.array(
-            [self.config.bidirectional and (self._current_line_idx % 2 == 1)],
-            dtype=bool,
-        )
-        # final_start, final_stop = self._adjust_line_bounds(
-        #     final_start, final_stop, final_reversed
-        # )
-        # final_start += int(self.config.line_start_marker_delay * self.line_duration)
-        # final_stop += int(self.config.line_stop_marker_delay * self.line_duration)
-
-        final_start += self.config.line_start_marker_delay
-        final_stop += self.config.line_stop_marker_delay
-
-        final_segment = np.empty(1, dtype=segment_dtype)
-        final_segment["start_nsync"] = final_start
-        final_segment["stop_nsync"] = final_stop
-        final_segment["frame_idx"] = self._current_frame_idx
-        final_segment["line_idx"] = self._current_line_idx
-        final_segment["reversed"] = final_reversed
-
-        self._assign_photons_to_segments(self._pending_photons, final_segment)
+    def _flush_open_lines(self):
+        """Bin the lines still open at the end of the stream."""
+        if len(self._open_starts) and not self._finished:
+            n = len(self._open_starts)
+            segments = self._make_segments(
+                self._open_starts,
+                self._line_count + np.arange(n, dtype=np.int64),
+            )
+            segments = segments[segments["frame_idx"] < self.config.frames]
+            self._assign_photons_to_segments(self._pending_photons, segments)
+        self._line_count += len(self._open_starts)
+        self._open_starts = np.empty((0,), dtype=np.int64)
         self._pending_photons = np.empty(
             (0,), dtype=self._pending_photons.dtype
         )
-        self._partial_start_nsync = None
-
-    # def _compute_stop_phase(
-    #     self,
-    #     frame_nsyncs: NDArray[np.uint64],
-    #     start_nsyncs: NDArray[np.uint64],
-    #     stop_nsyncs: NDArray[np.uint64],
-    #     default_phase: float = 0.80,
-    # ) -> None:
-    #     timing = analyze_stop_marker_timing(
-    #         frame_nsyncs, start_nsyncs, stop_nsyncs
-    #     )
-
-    #     if timing.pair_count:
-    #         # self.stop_marker_phase = timing.median_phase
-    #         self.line_duration = int(timing.median_duration)
-    #         self._stop_phase_computed = True
-    #     elif timing.median_interval is not None:
-    #         # self.stop_marker_phase = default_phase
-    #         self.line_duration = int(timing.median_interval * default_phase)
-    #         self._stop_phase_computed = True
-    #     else:
-    #         # self.stop_marker_phase = None
-    #         self.line_duration = 0
-
-# TODO: add option to select marker channels and validation of marker chan
-
 
 class SegmentReconstructor:
     """Reconstruct a single chunk of events into a (line, pixel) image, using
@@ -894,15 +976,19 @@ class SegmentReconstructor:
     the lines before and after it belong to different frames (a discontinuity).
     Such breaks are reported via the ``frame_break_line`` output variable: line
     index after which a frame-start marker was detected.
+
+    Pixels are always mapped linearly in time, ignoring ``harmonic_scan``:
+    the forward/backward alignment it serves needs no harmonic correction,
+    and a wrong ``scan_duty`` (which cannot be measured) would bias it.
+
+    The config is copied. A line duration it lacks is estimated from each
+    chunk and returned in the ``line_duration`` variable.
     """
 
-    def __init__(self, config: ScanConfig, laser_sync_rate: float = 40e6):
+    def __init__(self, config: ScanConfig):
         if not isinstance(config, ScanConfig):
             raise TypeError("SegmentReconstructor requires a ScanConfig object")
-        self.config = config
-        self.laser_sync_rate = laser_sync_rate # not used for anything?
-        # self.stop_marker_phase = None
-        # self.line_duration = 0
+        self.config = copy.deepcopy(config)
 
     def reconstruct(self, events: np.ndarray) -> xr.Dataset:
         """Process one chunk of events and return the reconstructed image.
@@ -912,16 +998,18 @@ class SegmentReconstructor:
 
         Returns:
             xr.Dataset with a ``photon_count`` variable of dims
-            ``("line", "pixel")`` and a ``frame_break_line`` variable listing
+            ``("line", "pixel")``, a ``frame_break_line`` variable listing
             the line index after which each frame-start marker found in the
-            chunk occurred (empty if the chunk doesn't span a frame boundary).
+            chunk occurred (empty if the chunk doesn't span a frame boundary)
+            and the scalar ``line_duration`` used (nsync units, -1 if there
+            was none).
         """
         if events.dtype != event_dtype:
             raise TypeError(
                 f"Expected events with dtype {event_dtype}, got {events.dtype}"
             )
 
-        photons = get_photons(events)
+        photons = photon_events(events)
         frame_markers, start_markers, stop_markers = resolve_markers(
             events,
             self.config.frame_start_marker_channel,
@@ -933,25 +1021,33 @@ class SegmentReconstructor:
             # Not enough line-start markers to bound a single complete line
             return self._empty_dataset()
 
-        # self._compute_stop_phase(
-        #     frame_markers["nsync"],
-        #     start_markers["nsync"],
-        #     stop_markers["nsync"],
-        # )
-
-        if self.config.line_duration is None:
-            _, self.config.line_duration = compute_line_duration(
+        line_duration = self.config.line_duration
+        if line_duration is None:
+            # A single chunk, so the estimate uses this chunk only. Its line
+            # offset within a frame is unknown: only frame markers exclude
+            # the intervals between frames. Callers with a reader can run
+            # prescan_first_frame instead, as for ImageReconstructor.
+            estimate = estimate_line_duration(
                 frame_markers["nsync"],
                 start_markers["nsync"],
                 stop_markers["nsync"],
             )
+            if estimate.duration is None:
+                return self._empty_dataset()
+            issue = guessed_line_duration_issue(estimate)
+            if issue:
+                warnings.warn(issue, ScanConfigWarning, stacklevel=2)
+            line_duration = estimate.duration
+        else:
+            self._check_line_duration(
+                start_markers["nsync"], frame_markers["nsync"]
+            )
 
-
-        if self.config.line_duration <= 0:
+        if line_duration <= 0:
             return self._empty_dataset()
 
         start, stop, line_idx, reversed_mask = self._build_segments(
-            start_markers["nsync"]
+            start_markers["nsync"], line_duration
         )
         photon_count = np.zeros(
             (len(start), self.config.pixels), dtype=np.uint32
@@ -965,6 +1061,7 @@ class SegmentReconstructor:
             {
                 "photon_count": (("line", "pixel"), photon_count),
                 "frame_break_line": (("frame_break",), frame_break_lines),
+                "line_duration": ((), int(line_duration)),
             },
             coords={
                 "line": np.arange(len(start)),
@@ -972,6 +1069,16 @@ class SegmentReconstructor:
                 "frame_break": np.arange(len(frame_break_lines)),
             },
         )
+
+    def _check_line_duration(
+        self, start_nsyncs: NDArray[np.uint64], frame_nsyncs: NDArray[np.uint64]
+    ) -> None:
+        """Warn if the given line duration exceeds the chunk's line period."""
+        periods = within_frame_intervals(start_nsyncs, frame_nsyncs)
+        period = float(np.median(periods)) if len(periods) else None
+        issue = line_duration_issue(self.config.line_duration, period)
+        if issue:
+            warnings.warn(issue, ScanConfigWarning, stacklevel=3)
 
     def _find_frame_breaks(
         self, frame_nsyncs: NDArray[np.uint64], start_nsyncs: NDArray[np.uint64]
@@ -983,9 +1090,6 @@ class SegmentReconstructor:
 
         used_starts = start_nsyncs[:-1].astype(np.int64)
         idx = np.searchsorted(used_starts, frame_nsyncs.astype(np.int64), side="right") - 1
-        # A frame marker before the first reconstructed line has no previous
-        # line to report a break after; drop it instead of clamping to 0.
-        # idx = idx[idx >= 0]
         return np.clip(idx, 0, len(used_starts) - 1)
 
     def _empty_dataset(self) -> xr.Dataset:
@@ -996,6 +1100,7 @@ class SegmentReconstructor:
                     np.zeros((0, self.config.pixels), dtype=np.uint32),
                 ),
                 "frame_break_line": (("frame_break",), np.empty(0, dtype=np.int64)),
+                "line_duration": ((), int(self.config.line_duration or -1)),
             },
             coords={
                 "line": np.arange(0),
@@ -1004,39 +1109,18 @@ class SegmentReconstructor:
             },
         )
 
-    # def _compute_stop_phase(
-    #     self,
-    #     frame_nsyncs: NDArray[np.uint64],
-    #     start_nsyncs: NDArray[np.uint64],
-    #     stop_nsyncs: NDArray[np.uint64],
-    #     default_phase: float = 0.80,
-    # ) -> None:
-    #     timing = analyze_stop_marker_timing(
-    #         frame_nsyncs, start_nsyncs, stop_nsyncs
-    #     )
-
-    #     if timing.pair_count:
-    #         # self.stop_marker_phase = timing.median_phase
-    #         self.line_duration = int(timing.median_duration)
-    #     elif timing.median_interval is not None:
-    #         # self.stop_marker_phase = default_phase
-    #         self.line_duration = int(timing.median_interval * default_phase)
-    #     else:
-    #         # self.stop_marker_phase = None
-    #         self.line_duration = 0
 
     def _build_segments(
-        self, start_nsyncs: NDArray[np.uint64]
+        self, start_nsyncs: NDArray[np.uint64], line_duration: int
     ) -> tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray]:
         line_idx = np.arange(len(start_nsyncs) - 1, dtype=np.int64)
         start, stop, reversed_mask = _build_line_windows(
             start_nsyncs[:-1],
-            line_duration=self.config.line_duration,
+            line_duration=line_duration,
             line_idx=line_idx,
             bidirectional=self.config.bidirectional,
             line_start_marker_delay=self.config.line_start_marker_delay,
             line_stop_marker_delay=self.config.line_stop_marker_delay,
-            # laser_sync_rate=self.laser_sync_rate,
         )
 
         return start, stop, line_idx, reversed_mask
@@ -1075,6 +1159,9 @@ class SegmentReconstructor:
             stop[segment_index],
             self.config.pixels,
             reversed_flags,
+            # Linear on purpose, see the class docstring
+            harmonic_scan=False,
+            scan_duty=None,
         )
 
         valid_pixels = (pixels >= 0) & (pixels < self.config.pixels)
@@ -1093,56 +1180,69 @@ class TraceReconstructor:
     """
     def __init__(
         self,
-        start_time: float = 0.0,
-        stop_time: float = 10.0,
-        max_detector: int = 64,
-        bin_width: float = 1e-3,
-        sync_rate: float = 40e6,
+        *,
+        sync_rate: float,
+        stop_time_s: float,
+        start_time_s: float = 0.0,
+        bin_width_s: float = 1e-3,
+        max_detector_channels: int = DETECTOR_CHANNELS,
         outputs: Sequence[str] | None = None,
+        frame_start_marker_channel: int = DEFAULT_FRAME_START_MARKER_CHANNEL,
+        line_start_marker_channel: int = DEFAULT_LINE_START_MARKER_CHANNEL,
+        line_stop_marker_channel: int = DEFAULT_LINE_STOP_MARKER_CHANNEL,
     ):
         """
         Initialize a trace reconstructor.
 
         Parameters:
-            start_time_s (float): Start time in seconds. Default: 0.0
-            stop_time_s (float): Stop time in seconds. Default: 10.0
-            max_detector (int): Maximum detector index. Default: 64
+            sync_rate (float): Sync rate in Hz (``reader.header.sync_rate``).
+            stop_time_s (float): End of the trace window in seconds.
+            start_time_s (float): Start of the trace window in seconds.
+                Default: 0.0
             bin_width_s (float): Time bin width in seconds. Default: 1e-3 (1 ms)
-            sync_rate (float): Sync rate in Hz. Default: 40e6 (40 MHz)
+            max_detector_channels (int): Detector channels kept. Default: all the
+                record format can hold.
             outputs (list of str, optional): List of outputs to compute.
                 - "photon_count": intensity trace per detector
                 - "markers": marker times (frame start, line start, line stop)
                 If None, both outputs are computed.
+            frame_start_marker_channel, line_start_marker_channel, line_stop_marker_channel (int):
+                Marker input bits, as in ScanConfig.
         """
 
         if sync_rate <= 0:
             raise ValueError("sync_rate must be positive")
-        if bin_width <= 0:
+        if bin_width_s <= 0:
             raise ValueError("bin_width_s must be positive")
-        if start_time >= stop_time:
+        if start_time_s >= stop_time_s:
             raise ValueError("start_time_s must be less than stop_time_s")
 
-        self.start_time = start_time
-        self.stop_time = stop_time
-        self.max_detector = max_detector
-        self.bin_width = bin_width
+        self.start_time_s = start_time_s
+        self.stop_time_s = stop_time_s
+        self.max_detector_channels = max_detector_channels
+        self.bin_width_s = bin_width_s
         self.sync_rate = sync_rate
+        self.marker_channels = (
+            check_marker_bit("frame_start_marker_channel", frame_start_marker_channel),
+            check_marker_bit("line_start_marker_channel", line_start_marker_channel),
+            check_marker_bit("line_stop_marker_channel", line_stop_marker_channel),
+        )
 
         # Calculate number of bins
-        self.n_bins = int(np.ceil((stop_time - start_time) / bin_width))
+        self.n_bins = int(np.ceil((stop_time_s - start_time_s) / bin_width_s))
 
         # Convert time boundaries to nsync
-        self.start_nsync = int(start_time * sync_rate)
-        self.stop_nsync = int(stop_time * sync_rate)
-        self.bin_width_nsync = int(bin_width * sync_rate)
+        self.start_nsync = int(start_time_s * sync_rate)
+        self.stop_nsync = int(stop_time_s * sync_rate)
+        self.bin_width_nsync = int(bin_width_s * sync_rate)
 
         # Create time edges and bin centers
         self.time_edges_nsync = (
             np.arange(self.n_bins + 1, dtype=np.float64) * self.bin_width_nsync
         ) + self.start_nsync
-        self.time_axis = (
-            (np.arange(self.n_bins, dtype=np.float64) + 0.5) * self.bin_width
-            + self.start_time
+        self.time_axis_s = (
+            (np.arange(self.n_bins, dtype=np.float64) + 0.5) * self.bin_width_s
+            + self.start_time_s
         )
 
         # Set outputs
@@ -1161,14 +1261,13 @@ class TraceReconstructor:
         # Initialize arrays
         if "photon_count" in self.requested_outputs:
             self.intensity = np.zeros(
-                (self.n_bins, max_detector), dtype=np.uint64
+                (self.n_bins, max_detector_channels), dtype=np.uint64
             )
 
         if "markers" in self.requested_outputs:
-            self.marker_times = {
-                "frame_start": np.array([], dtype=np.uint64),
-                "line_start": np.array([], dtype=np.uint64),
-                "line_stop": np.array([], dtype=np.uint64),
+            # nsync of the markers in the window, per role
+            self.marker_nsyncs = {
+                role: np.array([], dtype=np.uint64) for role in MARKER_ROLES
             }
 
         self.active_detectors = set()
@@ -1187,7 +1286,7 @@ class TraceReconstructor:
 
         # Extract and bin photons by time
         if "photon_count" in self.requested_outputs:
-            photons = get_photons(events)
+            photons = photon_events(events)
 
             # Find bin indices for each photon
             bin_indices = (
@@ -1201,7 +1300,7 @@ class TraceReconstructor:
             valid = (
                 (bin_indices >= 0)
                 & (bin_indices < self.n_bins)
-                & (photons["channel"] < self.max_detector)
+                & (photons["channel"] < self.max_detector_channels)
             )
 
             if np.count_nonzero(valid) > 0:
@@ -1216,52 +1315,32 @@ class TraceReconstructor:
 
         # Extract markers within the time window
         if "markers" in self.requested_outputs:
-            (
-                frame_markers,
-                line_start_markers,
-                line_stop_markers,
-            ) = resolve_markers(events, 4, 1, 2)
-
-            # Filter markers within time range
-            frame_valid = (
-                (frame_markers["nsync"] >= self.start_nsync)
-                & (frame_markers["nsync"] < self.stop_nsync)
-            )
-            line_start_valid = (
-                (line_start_markers["nsync"] >= self.start_nsync)
-                & (line_start_markers["nsync"] < self.stop_nsync)
-            )
-            line_stop_valid = (
-                (line_stop_markers["nsync"] >= self.start_nsync)
-                & (line_stop_markers["nsync"] < self.stop_nsync)
-            )
-
-            self.marker_times["frame_start"] = np.append(
-                self.marker_times["frame_start"],
-                frame_markers["nsync"][frame_valid],
-            )
-            self.marker_times["line_start"] = np.append(
-                self.marker_times["line_start"],
-                line_start_markers["nsync"][line_start_valid],
-            )
-            self.marker_times["line_stop"] = np.append(
-                self.marker_times["line_stop"],
-                line_stop_markers["nsync"][line_stop_valid],
-            )
+            markers = resolve_markers(events, *self.marker_channels)
+            for role, found in zip(MARKER_ROLES, markers):
+                nsync = found["nsync"]
+                in_window = (nsync >= self.start_nsync) & (nsync < self.stop_nsync)
+                self.marker_nsyncs[role] = np.append(
+                    self.marker_nsyncs[role], nsync[in_window]
+                )
 
     def finalize(self) -> xr.Dataset:
         """Finalize and return results as xarray Dataset.
-        
+
         Returns:
             xr.Dataset: Dataset containing:
                 - photon_count: intensity trace with dimensions (time, channel)
-                - frame_start_times: frame start marker times
-                - line_start_times: line start marker times
-                - line_stop_times: line stop marker times
+                - frame_start_marker_times_s, line_start_marker_times_s,
+                  line_stop_marker_times_s: marker times in seconds, each
+                  along its own dimension (frame_start_marker, ...); present,
+                  possibly empty, when "markers" was requested
         """
 
         data = {}
         channels = max(self.active_detectors) + 1 if self.active_detectors else 1
+        coords = {
+            "time": self.time_axis_s,
+            "channel": np.arange(channels),
+        }
 
         if "photon_count" in self.requested_outputs:
             # Trim intensity array to active channels
@@ -1269,38 +1348,10 @@ class TraceReconstructor:
             data["photon_count"] = (("time", "channel"), intensity)
 
         if "markers" in self.requested_outputs:
-            # Convert marker times from nsync to seconds
-            frame_start = (
-                self.marker_times["frame_start"] / self.sync_rate
-            )
-            line_start = (
-                self.marker_times["line_start"] / self.sync_rate
-            )
-            line_stop = (
-                self.marker_times["line_stop"] / self.sync_rate
-            )
-
-            # Always add marker fields, even if empty
-            data["frame_start_times"] = (("frame_marker",), frame_start)
-            data["line_start_times"] = (("line_start_marker",), line_start)
-            data["line_stop_times"] = (("line_stop_marker",), line_stop)
-
-        coords = {
-            "time": self.time_axis,
-            "channel": np.arange(channels),
-        }
-
-        if "markers" in self.requested_outputs:
-            # Always add marker coordinates, even if empty
-            coords["frame_marker"] = np.arange(
-                len(self.marker_times["frame_start"])
-            )
-            coords["line_start_marker"] = np.arange(
-                len(self.marker_times["line_start"])
-            )
-            coords["line_stop_marker"] = np.arange(
-                len(self.marker_times["line_stop"])
-            )
+            for role in MARKER_ROLES:
+                nsyncs = self.marker_nsyncs[role]
+                data[f"{role}_times_s"] = ((role,), nsyncs / self.sync_rate)
+                coords[role] = np.arange(len(nsyncs))
 
         return xr.Dataset(data, coords=coords)
 

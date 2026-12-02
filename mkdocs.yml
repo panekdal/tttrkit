@@ -1,0 +1,107 @@
+site_name: tttrkit
+site_description: Streaming reader and decoder for PicoQuant TTTR files
+site_url: https://panekdal.github.io/tttrkit/
+repo_url: https://github.com/panekdal/tttrkit
+repo_name: panekdal/tttrkit
+edit_uri: ""
+
+theme:
+  name: material
+  features:
+    - navigation.indexes
+    - navigation.footer
+    - navigation.top
+    - content.code.copy
+    - search.highlight
+  palette:
+    - media: "(prefers-color-scheme: light)"
+      scheme: default
+      toggle:
+        icon: material/brightness-7
+        name: Switch to dark mode
+    - media: "(prefers-color-scheme: dark)"
+      scheme: slate
+      toggle:
+        icon: material/brightness-4
+        name: Switch to light mode
+
+nav:
+  - Home: index.md
+  - Examples:
+      - examples/index.md
+      - examples/example_01_bidirectional_linear_masking.ipynb
+      - examples/example_02_markers_bidirectional_harmonic.ipynb
+      - examples/example_03_sted_4sequences.ipynb
+      - examples/example_04_phasor_calibration.ipynb
+  - API reference:
+      - api/index.md
+      - tttrkit.ptuio:
+          - api/ptuio/index.md
+          - api/ptuio/reader.md
+          - api/ptuio/config.md
+          - api/ptuio/workflow.md
+          - api/ptuio/reconstructor.md
+          - api/ptuio/diagnostics.md
+          - api/ptuio/decoder.md
+      - tttrkit.analysis:
+          - api/analysis/index.md
+          - api/analysis/decay.md
+          - api/analysis/phasor.md
+          - api/analysis/visualization.md
+
+plugins:
+  - search
+  - mkdocs-jupyter:
+      # Notebooks in docs/examples are executed copies (scripts/sync_docs_notebooks.py);
+      # the data they load is not available when building the site.
+      execute: false
+      include: ["*.ipynb"]
+      include_source: true
+  - mkdocstrings:
+      handlers:
+        python:
+          paths: [src]
+          inventories:
+            - https://docs.python.org/3/objects.inv
+            - https://numpy.org/doc/stable/objects.inv
+            - https://docs.xarray.dev/en/stable/objects.inv
+          options:
+            extensions:
+              - scripts/griffe_sphinx_roles.py
+            docstring_style: google
+            docstring_options:
+              # Types are in the signatures; parameters are sometimes documented
+              # in groups ("lifetime_min, lifetime_max: ...").
+              warn_missing_types: false
+              warn_unknown_params: false
+            docstring_section_style: list
+            filters: ["!^_"]
+            heading_level: 1
+            show_root_heading: true
+            show_root_full_path: true
+            show_symbol_type_heading: true
+            show_symbol_type_toc: true
+            members_order: source
+            merge_init_into_class: true
+            separate_signature: true
+            show_signature_annotations: true
+            signature_crossrefs: true
+
+markdown_extensions:
+  - admonition
+  - attr_list
+  - toc:
+      permalink: true
+  - pymdownx.details
+  - pymdownx.highlight:
+      anchor_linenums: true
+  - pymdownx.inlinehilite
+  - pymdownx.snippets:
+      base_path: ["."]
+      check_paths: true
+  - pymdownx.superfences
+
+watch:
+  - README.md
+  - src
+  - scripts
