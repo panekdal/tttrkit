@@ -5,7 +5,7 @@ from types import SimpleNamespace
 import numpy as np
 import pytest
 
-from tttrkit.ptuio import calibration
+from tttrkit.ptuio import workflow
 from tttrkit.ptuio.config import ScanConfig
 
 from test_frame_sync import PERIOD, make_stream
@@ -16,13 +16,13 @@ def prealign(events, monkeypatch):
     # line_duration is set, so no pre-scan reads the reader, which only
     # supplies the sync rate.
     monkeypatch.setattr(
-        calibration, "_read_probe_chunk", lambda *args, **kwargs: (events, 0)
+        workflow, "_read_probe_chunk", lambda *args, **kwargs: (events, 0)
     )
     config = ScanConfig(
         lines=40, pixels=4, bidirectional=True, line_duration=PERIOD * 8 // 10
     )
     reader = SimpleNamespace(header=SimpleNamespace(sync_rate=40e6))
-    return calibration.estimate_bidirectional_prealign(
+    return workflow.estimate_bidirectional_prealign(
         reader, config, verbose=False
     )
 

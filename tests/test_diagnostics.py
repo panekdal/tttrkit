@@ -1,6 +1,6 @@
 import numpy as np
 
-from tttrkit.ptuio.marker_timing import (
+from tttrkit.ptuio.diagnostics import (
     analyze_stop_marker_timing,
     coincident_stop_issue,
     estimate_line_duration,

@@ -76,7 +76,7 @@ def test_from_dict_rejects_unknown_keys():
 def test_image_reconstructor_keeps_its_own_config():
     config = ScanConfig(**GEOMETRY, line_duration=100)
     rec = ImageReconstructor(
-        config, outputs=["photon_count"], tcspc_channels=16, **ACQUISITION
+        config, outputs=["photon_count"], **ACQUISITION
     )
     config.pixels = 8
     assert rec.config.pixels == 4

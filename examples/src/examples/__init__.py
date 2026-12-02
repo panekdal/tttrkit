@@ -45,7 +45,3 @@ def data_path(relative: str) -> Path:
         f"{relative!r} not found in any example data directory:\n  {searched}\n"
         f"Set {DATA_ENV_VAR} (e.g. in the repository's .env file) to the folder containing it."
     )
-
-
-def main() -> None:
-    print("Hello from examples!")

@@ -53,21 +53,37 @@ These utilities are intended to facilitate analysis and visualization of FLIM da
 
 ## Installation
 
-Install the package with:
+Install the package (Python 3.10 or newer) with:
 
 ```bash
 pip install tttrkit
 ```
 
+The plotting helpers in `tttrkit.analysis.visualization` need matplotlib, which the `plot` extra installs:
+
+```bash
+pip install "tttrkit[plot]"
+```
+
 ## Basic usage
 
-See the example notebooks for basic usage.
+See the example notebooks in [examples/](examples/README.md) for basic usage.
 
 ## Development
 
 Development takes place on GitHub.
 
 For issues, feature requests, and contributions, please use the project's GitHub repository.
+
+The repository is a [uv](https://docs.astral.sh/uv/) workspace with one environment (`.venv`) at its root:
+
+```bash
+uv sync                  # tttrkit and the dev tools (pytest)
+uv run pytest            # run the tests
+uv sync --all-packages   # also the example notebooks (Jupyter, scikit-image, ...)
+```
+
+`uv sync` makes the environment match exactly what it installs, so a plain `uv sync` removes the notebook packages again. Use `uv sync --all-packages` if you work with the notebooks.
 
 ## Status
 

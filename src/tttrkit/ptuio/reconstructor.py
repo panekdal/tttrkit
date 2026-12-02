@@ -23,7 +23,7 @@ from .decoder import (
     photon_events,
     resolve_markers,
 )
-from .marker_timing import (
+from .diagnostics import (
     estimate_line_duration,
     frame_boundary_mismatch,
     guessed_line_duration_issue,
@@ -125,7 +125,7 @@ class ImageReconstructor:
         tcspc_resolution: float,
         roi_mask: np.ndarray | None = None,
         outputs: Sequence[str] | None = None,
-        tcspc_channels: int = DTIME_CHANNELS,
+        sync_periods: float = 1.05,
     ):
         """
         Initialize an image reconstructor.
@@ -154,11 +154,16 @@ class ImageReconstructor:
                 - "tcspc_histogram"
                 If None, all outputs are computed.
 
-            tcspc_channels (int): Number of raw dtime channels kept; photons
+            sync_periods (float): Sync periods covered by the TCSPC
+                channels kept: tcspc_channels = ceil(sync_periods / (sync_rate
+                * tcspc_resolution)), at most 2**15 (dtime has 15-bit
+                resolution); the histogram has tcspc_channels bins. Photons
                 with dtime >= tcspc_channels are discarded (with a
-                DataQualityWarning if many). Cannot exceed 2**15, since dtime
-                has 15-bit resolution (the default, which keeps every
-                photon). The histogram has tcspc_channels bins.
+                DataQualityWarning if many; photons_per_sync_period shows
+                where their dtimes lie). The default 1.05 keeps photons
+                slightly past one period, as some setups record. Use d (plus
+                the margin) for a sync divider d the hardware did not fold;
+                a large value keeps every photon.
         """
 
         if not isinstance(config, ScanConfig):
@@ -166,9 +171,11 @@ class ImageReconstructor:
         if config.line_duration is None:
             raise ValueError(
                 "ScanConfig.line_duration is not set. Run "
-                "tttrkit.ptuio.prescan.prescan_first_frame(reader, config) "
+                "tttrkit.ptuio.prescan_first_frame(reader, config) "
                 "first: it estimates the line duration from the first frame "
-                "of the data and fills it in. Or set it explicitly."
+                "of the data and fills it in. Or set it explicitly, or use "
+                "tttrkit.ptuio.reconstruct_image(reader, config), which "
+                "runs the pre-scan itself."
             )
         if config.line_duration <= 0:
             raise ValueError(
@@ -180,11 +187,11 @@ class ImageReconstructor:
             raise ValueError(
                 "sync_rate and tcspc_resolution must be positive"
             )
-        if tcspc_channels > DTIME_CHANNELS:
-            raise ValueError(
-                f"tcspc_channels cannot exceed {DTIME_CHANNELS} "
-                "(dtime has 15-bit resolution)"
-            )
+        if sync_periods <= 0:
+            raise ValueError(f"sync_periods must be positive, got {sync_periods}")
+        # Rounded first, so that float noise cannot add a channel
+        channels = np.ceil(round(sync_periods / (sync_rate * tcspc_resolution), 6))
+        tcspc_channels = min(int(channels), DTIME_CHANNELS)
         # A copy: the output arrays and the frame sync state are built for
         # this config, so later changes to the caller's config must not
         # reach a running reconstruction. Reconstruct again for a new one.
@@ -214,6 +221,7 @@ class ImageReconstructor:
         self.requested_outputs = set(outputs)
         self._resolve_dependencies()
 
+        self.sync_periods = sync_periods
         self.tcspc_channels = tcspc_channels
         # Raw dtime channel width, also the width of a histogram bin
         self.tcspc_resolution = tcspc_resolution
@@ -520,7 +528,8 @@ class ImageReconstructor:
 
         print("Reconstruction finished.")
 
-        return xr.Dataset(data, coords=coords, attrs=self._data_quality())
+        attrs = {"line_duration": self.line_duration, **self._data_quality()}
+        return xr.Dataset(data, coords=coords, attrs=attrs)
 
     def _data_quality(self) -> dict:
         """Warn about significant losses; return counts for Dataset.attrs.
@@ -546,7 +555,9 @@ class ImageReconstructor:
             warnings.warn(
                 f"{tcspc} of {in_lines} photons ({tcspc / in_lines:.2%}) have "
                 f"a TCSPC channel >= tcspc_channels={self.tcspc_channels} and "
-                f"were discarded; tcspc_channels is likely too small.",
+                f"were discarded (sync_periods={self.sync_periods}). "
+                f"tttrkit.ptuio.photons_per_sync_period(reader) shows where "
+                f"the TCSPC channels of the photons lie.",
                 DataQualityWarning,
                 stacklevel=3,
             )

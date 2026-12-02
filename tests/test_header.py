@@ -1,15 +1,16 @@
 """Acquisition values come from the file header, never from assumed defaults."""
 
 import struct
+from types import SimpleNamespace
 
 import numpy as np
 import pytest
 
-from tttrkit.ptuio.calibration import estimate_tcspc_channels
 from tttrkit.ptuio.decoder import DTIME_CHANNELS, T3_WRAPAROUND, TTTRType, event_dtype
 from tttrkit.ptuio.file import Header, TagTypes
 from tttrkit.ptuio.reader import TTTRReader
 from tttrkit.ptuio.reconstructor import TraceReconstructor
+from tttrkit.ptuio.diagnostics import photons_per_sync_period
 
 T3_TAGS = {
     "TTResultFormat_TTTRRecType": (TagTypes.tyInt8, TTTRType.HydraHarp2T3),
@@ -68,11 +69,28 @@ def test_wraparound_tag_is_optional_and_checked(tmp_path):
     TTTRReader(write_ptu(tmp_path / "wrap.ptu", tags))
 
 
-def test_estimate_tcspc_channels():
-    # 80 MHz at 32 ps: 391 channels per period
-    assert estimate_tcspc_channels(80e6, 32e-12, buffer=10) == 401
-    # capped at what a 15-bit dtime can address
-    assert estimate_tcspc_channels(1e6, 1e-12) == DTIME_CHANNELS
+class _FakeReader:
+    """header and iter_events of a TTTRReader, over the given chunks."""
+
+    def __init__(self, chunks, sync_rate, tcspc_resolution):
+        self.chunks = chunks
+        self.header = SimpleNamespace(sync_rate=sync_rate, tcspc_resolution=tcspc_resolution)
+
+    def iter_events(self, chunk_size):
+        yield from self.chunks
+
+
+def test_photons_per_sync_period():
+    # 80 MHz at 32 ps: 390.625 channels per period, 84 periods up to 2**15
+    events = np.zeros(6, dtype=event_dtype)
+    events["dtime"] = [0, 390, 391, 1000, DTIME_CHANNELS - 1, 500]
+    events["special"] = [0, 0, 0, 0, 0, 1]  # the last is a marker
+    reader = _FakeReader([events, events], 80e6, 32e-12)
+    counts = photons_per_sync_period(reader)
+    assert len(counts) == 84
+    assert counts[:3].tolist() == [4, 2, 2]
+    assert counts[83] == 2 and counts.sum() == 10
+    assert photons_per_sync_period(reader, max_chunks=1).sum() == 5
 
 
 def test_trace_reconstructor_uses_the_given_marker_channels():

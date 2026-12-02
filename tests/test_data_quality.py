@@ -7,7 +7,7 @@ import numpy as np
 import pytest
 
 from tttrkit.ptuio.decoder import event_dtype
-from tttrkit.ptuio.prescan import prescan_events
+from tttrkit.ptuio.workflow import prescan_events
 from tttrkit.ptuio.reconstructor import (
     DataQualityWarning,
     FrameSyncWarning,
@@ -32,7 +32,7 @@ def _photon_in_line(f, l, dtime=10, channel=0):
     return (t, dtime, channel, 0)
 
 
-def run(events, chunk=None, tcspc_channels=1024, **cfg):
+def run(events, chunk=None, sync_periods=1.05, **cfg):
     kw = dict(lines=LINES, pixels=PIXELS, frames=FRAMES, max_detector_channels=2)
     kw.update(cfg)
     config = ScanConfig(**kw)
@@ -42,7 +42,7 @@ def run(events, chunk=None, tcspc_channels=1024, **cfg):
         warnings.simplefilter("always")
         prescan_events(chunks, config)
         rec = ImageReconstructor(
-            config, outputs=["photon_count"], tcspc_channels=tcspc_channels,
+            config, outputs=["photon_count"], sync_periods=sync_periods,
             **ACQUISITION,
         )
         for c in chunks:
@@ -61,6 +61,7 @@ def test_clean_stream_attrs(chunk):
     ds, quality = run(make_stream(), chunk=chunk)
     assert quality == []
     assert ds.attrs == {
+        "line_duration": PERIOD * 8 // 10,  # the stop markers of make_stream
         "photons_in_lines": IN_LINES,
         "photons_discarded_tcspc": 0,
         "photons_discarded_detector": 0,
@@ -71,28 +72,40 @@ def test_clean_stream_attrs(chunk):
     }
 
 
+@pytest.mark.parametrize(
+    "sync_periods, channels",
+    [(1.05, 5250), (1, 5000), (0.03, 150), (2, 10000), (100, 2**15)],
+)
+def test_sync_periods_set_the_tcspc_channels(sync_periods, channels):
+    # ACQUISITION: 40 MHz at 5 ps, 5000 channels per sync period
+    config = ScanConfig(lines=LINES, pixels=PIXELS, frames=FRAMES, line_duration=10)
+    rec = ImageReconstructor(config, sync_periods=sync_periods, **ACQUISITION)
+    assert rec.tcspc_channels == channels
+
+
 BIG = LINES * 200  # enough photons for one outlier to stay below 0.1 %
 
 
 def test_single_tcspc_outlier_is_counted_not_warned():
     events = make_stream(lines=BIG)  # dtimes up to 100 * 2 + BIG - 1
-    events = _with(events, [_photon_in_line(0, 3, dtime=5000)])
-    ds, quality = run(events, lines=BIG, tcspc_channels=4096)
+    events = _with(events, [_photon_in_line(0, 3, dtime=6000)])  # past 1.05 periods
+    ds, quality = run(events, lines=BIG)
     assert ds.attrs["photons_discarded_tcspc"] == 1
     assert quality == []
 
 
-def test_too_few_tcspc_channels_is_warned():
-    # make_stream dtimes are 100 * frame + line: frame 2 has 200..207
-    ds, quality = run(make_stream(), tcspc_channels=150)
+def test_too_few_sync_periods_is_warned():
+    # make_stream dtimes are 100 * frame + line: frame 2 has 200..207;
+    # 0.03 periods are 150 channels
+    ds, quality = run(make_stream(), sync_periods=0.03)
     assert ds.attrs["photons_discarded_tcspc"] == LINES
-    assert len(quality) == 1 and "tcspc_channels" in str(quality[0].message)
+    assert len(quality) == 1 and "sync_periods=0.03" in str(quality[0].message)
 
 
 def test_stray_detector_channel_is_counted_not_warned():
     events = make_stream(lines=BIG)
     events = _with(events, [_photon_in_line(1, 5, channel=53)])
-    ds, quality = run(events, lines=BIG, tcspc_channels=4096)
+    ds, quality = run(events, lines=BIG)
     assert ds.attrs["photons_discarded_detector"] == 1
     assert quality == []
 
@@ -109,7 +122,7 @@ def test_markers_with_unconfigured_inputs():
     # one glitch (frame + line start + input 8) among thousands of markers
     events = make_stream(lines=BIG)
     ds, quality = run(
-        _with(events, [(5 * PERIOD + 10, 0, 13, 1)]), lines=BIG, tcspc_channels=4096
+        _with(events, [(5 * PERIOD + 10, 0, 13, 1)]), lines=BIG
     )
     assert ds.attrs["markers_discarded"] == 1
     assert quality == []

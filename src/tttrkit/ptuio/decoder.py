@@ -135,11 +135,11 @@ class T3OverflowCorrector:
     """Decode T3 records and add the overflow periods to nsync.
 
     Stateful: feed the chunks of one file in order, from the start of the
-    data. The wraparound is T3_WRAPAROUND, fixed by the record format.
+    data, as TTTRReader.iter_events does. The wraparound is T3_WRAPAROUND,
+    fixed by the record format.
     """
 
     def __init__(self):
-        self.wraparound = T3_WRAPAROUND
         self.overflow_carry = 0
 
     def correct(self, records: np.ndarray) -> np.ndarray:
@@ -158,7 +158,7 @@ class T3OverflowCorrector:
         )
 
         overflow_correction = (
-            np.cumsum(overflow_count, dtype=np.uint64) * self.wraparound
+            np.cumsum(overflow_count, dtype=np.uint64) * T3_WRAPAROUND
         )
         overflow_total = overflow_correction + self.overflow_carry
 

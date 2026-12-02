@@ -1,21 +1,37 @@
 # tttrkit examples
 
-Jupyter notebooks in `src/examples/` demonstrating tttrkit.
+Jupyter notebooks in `src/examples/` showing basic tttrkit workflows on real
+measurements from different microscopes: image reconstruction from PTU files,
+scan configurations (bidirectional scans, line sequences and accumulations),
+fluorescence decays, and phasor analysis with calibration. Each notebook
+explains its steps and names the data file it needs at the top.
 
 ## Setup
 
-From the repository root:
+The examples need Python 3.14 or newer (uv downloads it if needed). From the repository root:
 
 ```sh
-uv sync --all-packages          # installs tttrkit and this examples package
+uv sync --all-packages          # installs tttrkit, the dev tools and this examples package
 cp .env.example .env            # then edit .env
 ```
+
+A plain `uv sync` installs only tttrkit and the dev tools, and removes the notebook packages (Jupyter, scikit-image, stackview) from the environment. Run `uv sync --all-packages` again to get them back.
+
+## Running the notebooks
+
+```sh
+uv run jupyter lab
+```
+
+or open a notebook in VS Code and select the `.venv` interpreter of the repository as the kernel.
+
+Interactive widgets (for example stackview viewers) need a running kernel; they do not show in a static copy of a notebook.
 
 ## Data
 
 Notebooks load data with `data_path("relative/path.ptu")` from the `examples`
 package. Files are looked up in the folders listed in `TTTRKIT_EXAMPLES_DATA`
-(`;`-separated on Windows), then in `examples/data/` (gitignored). Set the
+(`;`-separated on Windows, `:` elsewhere), then in `examples/data/` (gitignored). Set the
 variable in the gitignored `.env` at the repository root, or in your
 environment. Never commit absolute paths in notebooks.
 
