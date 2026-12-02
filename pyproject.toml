@@ -14,6 +14,12 @@ dependencies = [
     "xarray",
 ]
 
+[project.urls]
+Homepage = "https://github.com/panekdal/tttrkit"
+Documentation = "https://panekdal.github.io/tttrkit/"
+Source = "https://github.com/panekdal/tttrkit"
+Issues = "https://github.com/panekdal/tttrkit/issues"
+
 [project.optional-dependencies]
 # tttrkit.analysis.visualization
 plot = [

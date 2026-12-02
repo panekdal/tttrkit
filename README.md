@@ -1,5 +1,7 @@
 # tttrkit
 
+**Documentation:** https://panekdal.github.io/tttrkit/
+
 <!-- --8<-- [start:overview] -->
 **Tools for reading, streaming, and reconstructing images from PicoQuant TTTR data.**
 
@@ -69,7 +71,7 @@ pip install "tttrkit[plot]"
 
 ## Basic usage
 
-See the example notebooks in [examples/](examples/README.md) for basic usage.
+See the [examples](https://panekdal.github.io/tttrkit/examples/) in the documentation for basic usage. To run the notebooks yourself, see [examples/](https://github.com/panekdal/tttrkit/tree/main/examples) in the repository.
 
 ## Development
 
