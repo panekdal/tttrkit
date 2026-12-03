@@ -17,5 +17,5 @@
     "line_stop_marker_delay": 1.4035e-05,
     "tcspc_bins": 401
   },
-  "ptu_filename": "zeiss_plus1_resync.ptu"
+  "ptu_filename": "zeiss_bidi_f1_accu16.ptu"
 }

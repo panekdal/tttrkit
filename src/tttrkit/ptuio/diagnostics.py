@@ -471,7 +471,12 @@ def analyze_markers(
 ) -> dict:
     """Count the markers of the whole file, per raw marker value and per
     role (with the given marker channels), and list the (lines,
-    accumulations) pairs matching the line starts per frame marker."""
+    accumulations) pairs matching the line starts per frame marker.
+
+    Returns a dict with line_start_count, line_stop_count, frame_count,
+    raw_marker_distribution ({marker value: count}) and
+    suggested_combinations ([(lines, accumulations), ...]);
+    :func:`format_marker_analysis` shows it as text."""
     start_marker_count: int = 0
     stop_marker_count: int = 0
     frame_marker_count: int = 0
@@ -510,10 +515,12 @@ def analyze_markers(
         "suggested_combinations": suggestion_pairs,
     }
 
-    if verbose: print(_format_marker_suggestions(result))
+    if verbose: print(format_marker_analysis(result))
     return result
 
-def _format_marker_suggestions(analysis_results: dict) -> str:
+def format_marker_analysis(analysis_results: dict) -> str:
+    """The result of :func:`analyze_markers` as a text table (what it
+    prints with verbose=True)."""
     lines = []
     lines.append("\n=== ALL MARKER EVENTS ===")
     lines.append(f"{'  Channel':<12}{'Events detected':<12}")

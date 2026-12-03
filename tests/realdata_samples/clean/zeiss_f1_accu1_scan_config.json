@@ -15,5 +15,5 @@
     "line_stop_marker": 2,
     "tcspc_bins": 401
   },
-  "ptu_filename": "zeiss_f1_start_glitch.ptu"
+  "ptu_filename": "zeiss_f1_accu1.ptu"
 }

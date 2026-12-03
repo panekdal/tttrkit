@@ -105,6 +105,8 @@ class Header:
             tag_id_raw, index, typecode = struct.unpack("<32siI", block)
             tag_id = tag_id_raw.strip(b"\0").decode(errors="ignore")
             if tag_id == "Header_End":
+                # Like every tag it has an 8-byte value; the records follow it
+                read_tag_value(f, typecode)
                 self.data_offset = f.tell()
                 break
             if index >= 0:

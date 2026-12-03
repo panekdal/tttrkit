@@ -28,7 +28,12 @@ from .config import (
     ScanConfig,
     ScanConfigWarning,
 )
-from .diagnostics import FirstFrameScan, analyze_markers, photons_per_sync_period
+from .diagnostics import (
+    FirstFrameScan,
+    analyze_markers,
+    format_marker_analysis,
+    photons_per_sync_period,
+)
 from .reader import TTTRReader
 from .reconstructor import (
     ImageReconstructor,
@@ -36,11 +41,14 @@ from .reconstructor import (
     TraceReconstructor,
 )
 from .workflow import (
+    ProgressCallback,
+    bidirectional_profiles,
     estimate_bidirectional_prealign,
     estimate_bidirectional_shift,
     prescan_events,
     prescan_first_frame,
     reconstruct_image,
+    reconstruct_trace,
 )
 
 __all__ = [
@@ -48,16 +56,20 @@ __all__ = [
     "FirstFrameScan",
     "FrameSyncWarning",
     "ImageReconstructor",
+    "ProgressCallback",
     "ScanConfig",
     "ScanConfigWarning",
     "SegmentReconstructor",
     "TTTRReader",
     "TraceReconstructor",
     "analyze_markers",
+    "bidirectional_profiles",
     "estimate_bidirectional_prealign",
     "estimate_bidirectional_shift",
+    "format_marker_analysis",
     "photons_per_sync_period",
     "prescan_events",
     "prescan_first_frame",
     "reconstruct_image",
+    "reconstruct_trace",
 ]

@@ -6,7 +6,6 @@ import numpy as np
 from scipy.signal import savgol_filter, deconvolve, fftconvolve
 from scipy.ndimage import gaussian_filter1d
 from scipy.optimize import minimize
-import pandas as pd
 import json
 
 
@@ -17,6 +16,10 @@ def shift_decay(arr: np.ndarray, n: int) -> np.ndarray:
 
 
 def df_from_parameters(param):
+    """A one-row pandas DataFrame of ``param`` (needs pandas, which tttrkit
+    does not depend on)."""
+    import pandas as pd
+
     df = pd.DataFrame(
                 {k: param[k] for k in param.keys()}, index =[0]
                 )

@@ -63,10 +63,14 @@ def test_napari_flopa_pipeline(ptu):
         reader = h._open(ptu)
         cfg = ScanConfig(**config)
         prescan_first_frame(reader, cfg, chunk_size=h.CHUNK_SIZE)
+        # napari-flopa takes the TCSPC range in sync periods
+        sync_periods = (
+            tcspc * reader.header.sync_rate * reader.header.tcspc_resolution
+        )
         rec = ImageReconstructor(
             cfg,
             outputs=["photon_count"],
-            sync_periods=tcspc * reader.header.sync_rate * reader.header.tcspc_resolution,
+            sync_periods=sync_periods,
             sync_rate=reader.header.sync_rate,
             tcspc_resolution=reader.header.tcspc_resolution,
         )
@@ -81,7 +85,7 @@ def test_napari_flopa_pipeline(ptu):
             ptu_data,
             scan_config_from_dict(load_config(sidecar), rate),
             outputs=["photon_count"],
-            tcspc_channels_override=tcspc,
+            sync_periods=sync_periods,
             logger=ProgressLogger("collect"),
         )
         if not direct["photon_count"].values.any():

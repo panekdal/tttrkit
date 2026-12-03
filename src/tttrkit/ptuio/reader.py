@@ -1,3 +1,5 @@
+import os
+
 import numpy as np
 
 from .decoder import T3OverflowCorrector
@@ -22,6 +24,14 @@ class TTTRReader:
     @property
     def header(self):
         return self._header
+
+    @property
+    def n_records(self) -> int:
+        """Number of records in the file, from its size (the header's
+        TTResult_NumberOfRecords can be missing or wrong when an acquisition
+        was interrupted)."""
+        record_bytes = np.dtype(self.dtype).itemsize
+        return (os.path.getsize(self.path) - self.offset) // record_bytes
 
     def iter_events(self, chunk_size=1_000_000):
         """Yield decoded, overflow-corrected events (``event_dtype``) in
