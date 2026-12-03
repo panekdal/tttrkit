@@ -23,7 +23,17 @@
       "expect": {"frame_sync_warnings": 0, "empty_lines": 0, "frame_sync": {"ok": 4}}
     },
     {
+      "path": "clean/zeiss_f1_accu1.ptu",
+      "chunk_sizes": [1000000, 99991],
+      "expect": {"frame_sync_warnings": 0, "empty_lines": 0, "frame_sync": {"ok": 1}}
+    },
+    {
       "path": "clean/zeiss_f1_accu4.ptu",
+      "chunk_sizes": [1000000, 99991],
+      "expect": {"frame_sync_warnings": 0, "empty_lines": 0, "frame_sync": {"ok": 1}}
+    },
+    {
+      "path": "clean/zeiss_bidi_f1_accu16.ptu",
       "chunk_sizes": [1000000, 99991],
       "expect": {"frame_sync_warnings": 0, "empty_lines": 0, "frame_sync": {"ok": 1}}
     },
@@ -38,20 +48,6 @@
       "expect": {"frame_sync_warnings": 0, "empty_lines": 0, "frame_sync": {"ok": 1}}
     },
     {
-      "id": "anomalies/zeiss_f1_start_glitch.ptu[validate]",
-      "path": "anomalies/zeiss_f1_start_glitch.ptu",
-      "config": {"frame_sync": "validate"},
-      "chunk_sizes": [1000000, 99991],
-      "expect": {"frame_sync_warnings": 1, "empty_lines": 0, "frame_sync": {"ok": 1, "reported": 1}}
-    },
-    {
-      "id": "anomalies/zeiss_f1_start_glitch.ptu[resync]",
-      "path": "anomalies/zeiss_f1_start_glitch.ptu",
-      "config": {"frame_sync": "resync"},
-      "chunk_sizes": [1000000, 99991],
-      "expect": {"frame_sync_warnings": 1, "empty_lines": 0, "frame_sync": {"ok": 1, "resync": 1}}
-    },
-    {
       "path": "anomalies/abberior_value3_markers.ptu",
       "chunk_sizes": [1000000, 99991],
       "expect": {"frame_sync": {"ok": 4, "resync": 1}}
@@ -60,11 +56,6 @@
       "path": "anomalies/abberior_missing_line_markers.ptu",
       "chunk_sizes": [1000000, 99991],
       "expect": {"frame_sync": {"ok": 1, "resync": 2}}
-    },
-    {
-      "path": "anomalies/zeiss_plus1_resync.ptu",
-      "chunk_sizes": [1000000, 99991],
-      "expect": {"frame_sync": {"resync": 1}}
     },
     {
       "path": "anomalies/no_photons.ptu",

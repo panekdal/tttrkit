@@ -33,6 +33,14 @@ def write_ptu(path, tags):
     return str(path)
 
 
+def test_record_count_from_the_file_size(tmp_path):
+    path = write_ptu(tmp_path / "records.ptu", T3_TAGS)
+    assert TTTRReader(path).n_records == 0
+    with open(path, "ab") as f:
+        np.zeros(7, dtype=np.uint32).tofile(f)
+    assert TTTRReader(path).n_records == 7
+
+
 def test_acquisition_values_from_the_header(tmp_path):
     header = TTTRReader(write_ptu(tmp_path / "ok.ptu", T3_TAGS)).header
     assert header.sync_rate == 80e6
@@ -99,8 +107,8 @@ def test_trace_reconstructor_uses_the_given_marker_channels():
     events["special"] = 1
     events["channel"] = [8, 2, 1]  # frame, line start, line stop (rewired)
     rec = TraceReconstructor(
-        sync_rate=10.0,
-        stop_time_s=10.0,
+        stop_nsync=100,
+        bin_width_nsync=10,
         outputs=["markers"],
         frame_start_marker_channel=8,
         line_start_marker_channel=2,
@@ -108,13 +116,42 @@ def test_trace_reconstructor_uses_the_given_marker_channels():
     )
     rec.update(events)
     ds = rec.finalize()
-    assert ds["frame_start_marker_times_s"].values.tolist() == [1.0]
-    assert ds["line_start_marker_times_s"].values.tolist() == [2.0]
-    assert ds["line_stop_marker_times_s"].values.tolist() == [3.0]
+    assert ds["frame_start_marker_nsync"].values.tolist() == [10]
+    assert ds["line_start_marker_nsync"].values.tolist() == [20]
+    assert ds["line_stop_marker_nsync"].values.tolist() == [30]
 
 
-def test_trace_reconstructor_requires_sync_rate_and_window():
+def test_trace_reconstructor_requires_window_and_bin_width():
     with pytest.raises(TypeError):
-        TraceReconstructor(stop_time_s=1.0)
+        TraceReconstructor(stop_nsync=100)
     with pytest.raises(TypeError):
-        TraceReconstructor(sync_rate=40e6)
+        TraceReconstructor(bin_width_nsync=10)
+
+
+def test_trace_reconstructor_bins_in_nsync():
+    events = np.zeros(4, dtype=event_dtype)
+    events["nsync"] = [5, 14, 15, 34]  # 34: past the window
+    rec = TraceReconstructor(
+        start_nsync=5, stop_nsync=30, bin_width_nsync=10,
+        outputs=["photon_count"],
+    )
+    rec.update(events)
+    ds = rec.finalize()
+    # [5, 15), [15, 25), [25, 35): the last bin reaches past the window
+    assert ds["time"].values.tolist() == [10.0, 20.0, 30.0]
+    assert ds["time"].attrs["units"] == "nsync"
+    assert ds["photon_count"].values[:, 0].tolist() == [2, 1, 1]
+
+
+@pytest.mark.parametrize(
+    "kwargs",
+    [
+        {"stop_nsync": 100, "bin_width_nsync": 2.5},
+        {"stop_nsync": 100, "bin_width_nsync": 0},
+        {"start_nsync": 100, "stop_nsync": 100, "bin_width_nsync": 1},
+        {"start_nsync": -1, "stop_nsync": 100, "bin_width_nsync": 1},
+    ],
+)
+def test_trace_reconstructor_rejects_bad_windows(kwargs):
+    with pytest.raises(ValueError):
+        TraceReconstructor(**kwargs)

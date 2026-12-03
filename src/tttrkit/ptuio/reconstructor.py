@@ -293,6 +293,12 @@ class ImageReconstructor:
         if roi_mask is not None:
             self._roi_mask_stretched = self._stretch_roi_mask(roi_mask)
 
+    @property
+    def finished(self) -> bool:
+        """True once the last configured frame is complete: further events
+        are ignored, so the caller can stop reading."""
+        return self._finished
+
     def update(self, events: np.ndarray):
         if self._finished:
             return
@@ -525,8 +531,6 @@ class ImageReconstructor:
 
         # Only keep relevant coords
         coords = {k: v for k, v in all_coords.items() if k in used_dims}
-
-        print("Reconstruction finished.")
 
         attrs = {"line_duration": self.line_duration, **self._data_quality()}
         return xr.Dataset(data, coords=coords, attrs=attrs)
@@ -1171,20 +1175,28 @@ class SegmentReconstructor:
         np.add.at(photon_count, (lines[valid_pixels], pixels[valid_pixels]), 1)
 
 
+def _whole_nsync(name: str, value) -> int:
+    """*value* as an int, refusing fractions of a sync period."""
+    whole = int(value)
+    if whole != value:
+        raise ValueError(f"{name} must be a whole number of sync periods, got {value}")
+    return whole
+
+
 class TraceReconstructor:
     """Reconstruct time-resolved intensity traces from TTTR data.
     
     This class bins photon events into time bins and optionally extracts
     marker times (frame start, line start, line stop) within the specified
-    time window.
+    time window. Times are in sync periods (nsync), in and out; divide by
+    ``reader.header.sync_rate`` for seconds.
     """
     def __init__(
         self,
         *,
-        sync_rate: float,
-        stop_time_s: float,
-        start_time_s: float = 0.0,
-        bin_width_s: float = 1e-3,
+        stop_nsync: int,
+        bin_width_nsync: int,
+        start_nsync: int = 0,
         max_detector_channels: int = DETECTOR_CHANNELS,
         outputs: Sequence[str] | None = None,
         frame_start_marker_channel: int = DEFAULT_FRAME_START_MARKER_CHANNEL,
@@ -1195,11 +1207,10 @@ class TraceReconstructor:
         Initialize a trace reconstructor.
 
         Parameters:
-            sync_rate (float): Sync rate in Hz (``reader.header.sync_rate``).
-            stop_time_s (float): End of the trace window in seconds.
-            start_time_s (float): Start of the trace window in seconds.
-                Default: 0.0
-            bin_width_s (float): Time bin width in seconds. Default: 1e-3 (1 ms)
+            stop_nsync (int): End of the trace window (nsync, exclusive).
+            bin_width_nsync (int): Time bin width (nsync). The last bin may
+                reach past ``stop_nsync``.
+            start_nsync (int): Start of the trace window (nsync). Default: 0
             max_detector_channels (int): Detector channels kept. Default: all the
                 record format can hold.
             outputs (list of str, optional): List of outputs to compute.
@@ -1210,40 +1221,38 @@ class TraceReconstructor:
                 Marker input bits, as in ScanConfig.
         """
 
-        if sync_rate <= 0:
-            raise ValueError("sync_rate must be positive")
-        if bin_width_s <= 0:
-            raise ValueError("bin_width_s must be positive")
-        if start_time_s >= stop_time_s:
-            raise ValueError("start_time_s must be less than stop_time_s")
+        start_nsync = _whole_nsync("start_nsync", start_nsync)
+        stop_nsync = _whole_nsync("stop_nsync", stop_nsync)
+        bin_width_nsync = _whole_nsync("bin_width_nsync", bin_width_nsync)
+        if start_nsync < 0:
+            raise ValueError("start_nsync must not be negative")
+        if bin_width_nsync <= 0:
+            raise ValueError("bin_width_nsync must be positive")
+        if start_nsync >= stop_nsync:
+            raise ValueError("start_nsync must be less than stop_nsync")
 
-        self.start_time_s = start_time_s
-        self.stop_time_s = stop_time_s
+        self.start_nsync = start_nsync
+        self.stop_nsync = stop_nsync
+        self.bin_width_nsync = bin_width_nsync
         self.max_detector_channels = max_detector_channels
-        self.bin_width_s = bin_width_s
-        self.sync_rate = sync_rate
         self.marker_channels = (
             check_marker_bit("frame_start_marker_channel", frame_start_marker_channel),
             check_marker_bit("line_start_marker_channel", line_start_marker_channel),
             check_marker_bit("line_stop_marker_channel", line_stop_marker_channel),
         )
 
-        # Calculate number of bins
-        self.n_bins = int(np.ceil((stop_time_s - start_time_s) / bin_width_s))
+        # Bins covering the window; the last one may reach past its end
+        self.n_bins = -(-(stop_nsync - start_nsync) // bin_width_nsync)
 
-        # Convert time boundaries to nsync
-        self.start_nsync = int(start_time_s * sync_rate)
-        self.stop_nsync = int(stop_time_s * sync_rate)
-        self.bin_width_nsync = int(bin_width_s * sync_rate)
-
-        # Create time edges and bin centers
+        # Bin edges and centres (nsync)
         self.time_edges_nsync = (
-            np.arange(self.n_bins + 1, dtype=np.float64) * self.bin_width_nsync
-        ) + self.start_nsync
-        self.time_axis_s = (
-            (np.arange(self.n_bins, dtype=np.float64) + 0.5) * self.bin_width_s
-            + self.start_time_s
+            np.arange(self.n_bins + 1, dtype=np.uint64)
+            * np.uint64(bin_width_nsync)
+            + np.uint64(start_nsync)
         )
+        self.time_axis_nsync = (
+            np.arange(self.n_bins, dtype=np.float64) + 0.5
+        ) * bin_width_nsync + start_nsync
 
         # Set outputs
         if outputs is None:
@@ -1328,9 +1337,10 @@ class TraceReconstructor:
 
         Returns:
             xr.Dataset: Dataset containing:
-                - photon_count: intensity trace with dimensions (time, channel)
-                - frame_start_marker_times_s, line_start_marker_times_s,
-                  line_stop_marker_times_s: marker times in seconds, each
+                - photon_count: intensity trace with dimensions (time, channel);
+                  the time coordinate holds the bin centres (nsync)
+                - frame_start_marker_nsync, line_start_marker_nsync,
+                  line_stop_marker_nsync: marker times (nsync), each
                   along its own dimension (frame_start_marker, ...); present,
                   possibly empty, when "markers" was requested
         """
@@ -1338,7 +1348,7 @@ class TraceReconstructor:
         data = {}
         channels = max(self.active_detectors) + 1 if self.active_detectors else 1
         coords = {
-            "time": self.time_axis_s,
+            "time": ("time", self.time_axis_nsync, {"units": "nsync"}),
             "channel": np.arange(channels),
         }
 
@@ -1350,7 +1360,7 @@ class TraceReconstructor:
         if "markers" in self.requested_outputs:
             for role in MARKER_ROLES:
                 nsyncs = self.marker_nsyncs[role]
-                data[f"{role}_times_s"] = ((role,), nsyncs / self.sync_rate)
+                data[f"{role}_nsync"] = ((role,), nsyncs)
                 coords[role] = np.arange(len(nsyncs))
 
         return xr.Dataset(data, coords=coords)

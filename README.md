@@ -95,7 +95,7 @@ The documentation is built with [MkDocs](https://www.mkdocs.org/), from `docs/`,
 uv run --group docs mkdocs serve   # preview at http://127.0.0.1:8000
 ```
 
-It is published to GitHub Pages when a release is tagged. See [examples/](examples/README.md) for updating the notebooks shown in it.
+It is published to GitHub Pages when a release is tagged. See [examples/](https://github.com/panekdal/tttrkit/tree/main/examples) for updating the notebooks shown in it.
 
 ## Status
 
@@ -103,4 +103,4 @@ It is published to GitHub Pages when a release is tagged. See [examples/](exampl
 
 ## License
 
-[![License MIT](https://img.shields.io/badge/license-MIT-green.svg)](LICENSE)
+[![License MIT](https://img.shields.io/badge/license-MIT-green.svg)](https://github.com/panekdal/tttrkit/blob/main/LICENSE)

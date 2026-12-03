@@ -38,6 +38,19 @@ def test_line_without_stop_marker(monkeypatch):
     np.testing.assert_array_equal(ds["durations"], PERIOD * 8 // 10)
 
 
+def test_results_are_in_nsync_units(monkeypatch):
+    ds = prealign(make_stream(frames=1, lines=40), monkeypatch)
+    assert not any(name.endswith("_s") for name in ds.variables)
+    # The probe window opens half the pause (PERIOD - duration) before the
+    # start marker; probe pixels are whole nsync counts wide
+    pause = PERIOD - PERIOD * 8 // 10
+    time_axis = ds["time_axis"].values
+    assert time_axis[0] == -pause / 2
+    step = np.diff(time_axis)
+    np.testing.assert_array_equal(step, step[0])
+    assert ds["time_shift"].item() == ds["pixel_shift"].item() * step[0]
+
+
 def test_no_stop_markers(monkeypatch):
     events = make_stream(frames=1, lines=40)
     events = events[~((events["special"] == 1) & (events["channel"] == 2))]
