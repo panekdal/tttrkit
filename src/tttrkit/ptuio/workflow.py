@@ -23,7 +23,7 @@ import warnings
 
 import numpy as np
 import xarray as xr
-from scipy.optimize import curve_fit
+from scipy.optimize import OptimizeWarning, curve_fit
 from scipy.signal import correlate
 
 from .config import (
@@ -231,7 +231,9 @@ def _fit_gaussian_peak(
     shifts: np.ndarray,
     scores: np.ndarray,
     number_of_plot_points: int = 100,
-) -> tuple[float, np.ndarray, np.ndarray] | None:
+) -> tuple[float, float, np.ndarray, np.ndarray] | None:
+    """Gaussian fitted to *scores*: ``(centre, amplitude, fit_shifts, fit)``,
+    or None if the fit does not converge. A negative amplitude is a dip."""
     try:
         p0 = [
             scores.max() - scores.min(),
@@ -239,14 +241,85 @@ def _fit_gaussian_peak(
             0.1 * (shifts.max() - shifts.min()),
             scores.min(),
         ]
-        popt, _ = curve_fit(_gaussian, shifts, scores, p0=p0)
+        with warnings.catch_warnings():
+            # Flat or few scores leave the covariance undefined; unused here
+            warnings.simplefilter("ignore", OptimizeWarning)
+            popt, _ = curve_fit(_gaussian, shifts, scores, p0=p0)
         fit_shifts = np.linspace(shifts[0], shifts[-1], number_of_plot_points)
 
         fit = _gaussian(fit_shifts, *popt)
-        return float(popt[1]), fit_shifts, fit  # mu = estimated phase shift
+        return float(popt[1]), float(popt[0]), fit_shifts, fit
 
     except RuntimeError:
         return None
+
+
+def _choose_best_shift(
+    shifts: np.ndarray,
+    scores: np.ndarray,
+    fit_result: tuple[float, float, np.ndarray, np.ndarray] | None,
+) -> tuple[int, bool, str]:
+    """The best shift: the fitted peak if there is one inside the tested
+    range, otherwise the test shift with the highest score.
+
+    Returns ``(best_shift, fit_used, reason)``; *reason* says why the fit
+    was not used (empty if it was).
+    """
+    if fit_result is None:
+        reason = "the Gaussian fit did not converge"
+    else:
+        centre, amplitude, _, _ = fit_result
+        if amplitude <= 0:
+            reason = "the Gaussian fit is a dip, not a peak"
+        elif not shifts.min() <= centre <= shifts.max():
+            reason = "the fitted peak lies outside the tested range"
+        else:
+            return int(np.round(centre).item()), True, ""
+    # Of equal highest scores, the smallest change of the delays
+    best = shifts[scores == scores.max()]
+    return int(best[np.argmin(np.abs(best))]), False, reason
+
+
+def _alignment_score(photon_count: np.ndarray, parity: int) -> float | None:
+    """Correlation (at lag zero) of the forward and backward lines of a
+    (line, pixel) image whose first line runs in direction *parity*; None if
+    no pair of lines both hold photons."""
+    photon_count = photon_count.astype(np.float32)
+    if parity == 0:
+        fwd_vals = photon_count[0::2]
+        bwd_vals = photon_count[1::2]
+    else:
+        fwd_vals = photon_count[1::2]
+        bwd_vals = photon_count[0::2]
+
+    # Ensure same number of lines
+    num_pairs = min(len(fwd_vals), len(bwd_vals))
+    fwd_vals = fwd_vals[:num_pairs]
+    bwd_vals = bwd_vals[:num_pairs]
+
+    # Mask out zero rows
+    mask = ~((fwd_vals == 0).all(axis=1) | (bwd_vals == 0).all(axis=1))
+    fwd_vals = fwd_vals[mask]
+    bwd_vals = bwd_vals[mask]
+    if len(fwd_vals) == 0:
+        return None
+
+    # Subtract mean along each line (axis=1)
+    fwd_vals = fwd_vals - fwd_vals.mean(axis=1, keepdims=True)
+    bwd_vals = bwd_vals - bwd_vals.mean(axis=1, keepdims=True)
+
+    return float(np.sum(fwd_vals * bwd_vals))
+
+
+def _peak_at_edge(scores: np.ndarray) -> bool:
+    """Whether the scores still rise at either end of the tested range."""
+    if len(scores) < 2:
+        return False
+    top = scores.max()
+    return bool(
+        (scores[0] == top and scores[0] > scores[1])
+        or (scores[-1] == top and scores[-1] > scores[-2])
+    )
 
 
 def _skipped_line_parity(corrected_chunk: np.ndarray, config: ScanConfig, parity: int) -> int:
@@ -471,8 +544,13 @@ def estimate_bidirectional_shift(
     the forward and backward lines of a bidirectional scan.
 
     Each test shift is added to both delays of ``config``; the score is the
-    correlation of the forward and backward lines, and a Gaussian fitted to
-    the scores gives the best shift (the highest score if the fit fails).
+    correlation of the forward and backward lines, and the peak of a
+    Gaussian fitted to the scores gives the best shift. If the fit fails,
+    fits a dip, or puts its peak outside the tested range, the test shift
+    with the highest score is used instead. If that highest score is at
+    either end of the range, the best shift may lie beyond it: a
+    ``UserWarning`` says so and ``peak_at_edge`` is set; try a larger
+    ``max_shift``.
 
     Args:
         reader: TTTRReader instance; also gives the sync rate.
@@ -490,7 +568,11 @@ def estimate_bidirectional_shift(
         scores: correlation amplitude for each test_shift,
         fit: values of the Gaussian fit at each fit_shift (NaN if the fit
             did not converge),
-        fit_converged: whether the Gaussian fit converged.
+        fit_converged: whether the Gaussian fit converged,
+        fit_used: whether best_shift is the fitted peak (otherwise the
+            test shift with the highest score),
+        peak_at_edge: whether the highest score is at the first or last
+            test shift.
     """
 
     if not config.bidirectional:
@@ -533,53 +615,36 @@ def estimate_bidirectional_shift(
         seg_recon = SegmentReconstructor(test_config)
         ds = seg_recon.reconstruct(corrected_chunk)
 
-        photon_count = ds.photon_count.values.astype(np.float32)
-        if parity == 0:
-            fwd_vals = photon_count[0::2]
-            bwd_vals = photon_count[1::2]
-        else:
-            fwd_vals = photon_count[1::2]
-            bwd_vals = photon_count[0::2]
-
-        # Ensure same number of lines
-        num_pairs = min(len(fwd_vals), len(bwd_vals))
-        fwd_vals = fwd_vals[:num_pairs]
-        bwd_vals = bwd_vals[:num_pairs]
-
-        # Mask out zero rows
-        mask = ~((fwd_vals == 0).all(axis=1) | (bwd_vals == 0).all(axis=1))
-        fwd_vals = fwd_vals[mask]
-        bwd_vals = bwd_vals[mask]
-
-        if len(fwd_vals) == 0:
-            scores[i] = 0.0
-            if verbose:
-                print(f"Shift {shift / sync_rate * 1e6:.2f} μs → no usable line pairs")
-            continue
-
-        # Subtract mean along each line (axis=1)
-        fwd_vals = fwd_vals - fwd_vals.mean(axis=1, keepdims=True)
-        bwd_vals = bwd_vals - bwd_vals.mean(axis=1, keepdims=True)
-
-        # Compute dot products (correlation at lag zero)
-        score = np.sum(fwd_vals * bwd_vals)
-
-        scores[i] = score
+        score = _alignment_score(ds.photon_count.values, parity)
+        scores[i] = 0.0 if score is None else score
 
         if verbose:
-            print(f"Shift {shift / sync_rate * 1e6:.2f} μs → score {score:.2f}")
+            if score is None:
+                print(f"Shift {shift / sync_rate * 1e6:.2f} μs → no usable line pairs")
+            else:
+                print(f"Shift {shift / sync_rate * 1e6:.2f} μs → score {score:.2f}")
 
     fit_result = _fit_gaussian_peak(shifts, scores)
     if fit_result is None:
-        best_shift = int(shifts[np.argmax(scores)])
         fit_shifts = np.full_like(scores, np.nan, dtype=float)
         fit = np.full_like(scores, np.nan, dtype=float)
     else:
-        best_shift, fit_shifts, fit = fit_result
-        best_shift = int(np.round(best_shift).item())
+        _, _, fit_shifts, fit = fit_result
+    best_shift, fit_used, reason = _choose_best_shift(shifts, scores, fit_result)
+    peak_at_edge = _peak_at_edge(scores)
 
     if verbose:
+        if not fit_used:
+            print(f"Using the highest score: {reason}.")
         print(f"Best estimated shift: {best_shift / sync_rate * 1e6:.3f} μs")
+    if peak_at_edge:
+        warnings.warn(
+            f"The highest score is at the edge of the tested range "
+            f"(±{max_shift} nsync, {max_shift / sync_rate * 1e6:.3g} µs): "
+            "the best shift may lie outside it. Increase max_shift.",
+            UserWarning,
+            stacklevel=2,
+        )
 
     return xr.Dataset(
         {
@@ -587,6 +652,8 @@ def estimate_bidirectional_shift(
             "scores": (("test_shift",),scores),
             "fit": (("fit_shift",),fit),
             "fit_converged": ((), fit_result is not None),
+            "fit_used": ((), fit_used),
+            "peak_at_edge": ((), peak_at_edge),
         },
         coords={
             "test_shift": shifts,

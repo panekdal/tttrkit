@@ -157,21 +157,76 @@ def test_direction_profiles_with_backward_first_line():
         workflow._direction_profiles(image[:1], 0)
 
 
-@pytest.mark.parametrize("converges", [True, False])
-def test_bidirectional_shift_is_an_integer_with_fit_flag(monkeypatch, converges):
-    fit = (12.6, np.linspace(-100, 100, 7), np.zeros(7)) if converges else None
-    monkeypatch.setattr(workflow, "_fit_gaussian_peak", lambda *a, **k: fit)
-    ds = estimate_bidirectional_shift(
-        FakeReader(make_stream(frames=1)), config(bidirectional=True),
-        max_shift=100, steps=5, verbose=False,
+def _fit(centre, amplitude=1.0):
+    return centre, amplitude, np.linspace(-100, 100, 7), np.zeros(7)
+
+
+@pytest.mark.parametrize(
+    "fit, fit_used, best",
+    [
+        (_fit(12.6), True, 13),
+        (None, False, 50),  # the highest score
+        (_fit(250.0), False, 50),  # peak outside the tested range
+        (_fit(12.6, amplitude=-1.0), False, 50),  # a dip
+    ],
+)
+def test_choose_best_shift(fit, fit_used, best):
+    shifts = np.array([-100, -50, 0, 50, 100])
+    scores = np.array([1.0, 2.0, 3.0, 4.0, 3.5])
+    got, used, reason = workflow._choose_best_shift(shifts, scores, fit)
+    assert (got, used) == (best, fit_used)
+    assert isinstance(got, int)
+    assert (reason == "") is fit_used
+
+
+def test_alignment_score():
+    image = np.array([[0, 2, 0], [0, 4, 0], [9, 9, 9], [0, 0, 0]])
+    # Pair 1 correlates; pair 2 has an empty line and is left out
+    assert workflow._alignment_score(image, 0) == pytest.approx(
+        np.dot([-2 / 3, 4 / 3, -2 / 3], [-4 / 3, 8 / 3, -4 / 3])
     )
-    assert bool(ds["fit_converged"]) is converges
-    best = ds["best_shift"].item()
-    assert isinstance(best, int)
-    if converges:
-        assert best == 13
-    else:
-        assert best == int(ds["test_shift"].values[np.argmax(ds["scores"].values)])
+    assert workflow._alignment_score(np.zeros((4, 3)), 0) is None
+
+
+def test_choose_best_shift_keeps_the_delays_on_ties():
+    shifts = np.array([-100, -50, 0, 50, 100])
+    scores = np.array([2.0, 2.0, 2.0, 2.0, 1.0])
+    assert workflow._choose_best_shift(shifts, scores, None)[0] == 0
+
+
+@pytest.mark.parametrize(
+    "scores, at_edge",
+    [
+        ([1, 2, 3, 4, 5], True),
+        ([5, 4, 3, 2, 1], True),
+        ([1, 3, 5, 3, 1], False),
+        ([2, 2, 2, 2, 2], False),  # flat: no information, not a rise
+        ([1, 2, 3, 5, 5], False),  # flat at the end
+    ],
+)
+def test_peak_at_edge(scores, at_edge):
+    assert workflow._peak_at_edge(np.array(scores, dtype=float)) is at_edge
+
+
+@pytest.mark.parametrize("centre", [12.6, 250.0])
+def test_bidirectional_shift_falls_back_and_warns_at_the_edge(
+    monkeypatch, centre
+):
+    """Scores rising to the end of the range: the fitted peak is used only
+    inside the range, and the edge is reported either way."""
+    rising = iter(np.linspace(1.0, 2.0, 5))
+    monkeypatch.setattr(workflow, "_fit_gaussian_peak", lambda *a, **k: _fit(centre))
+    monkeypatch.setattr(workflow, "_alignment_score", lambda *a: next(rising))
+    with pytest.warns(UserWarning, match="edge of the tested range"):
+        ds = estimate_bidirectional_shift(
+            FakeReader(make_stream(frames=1)), config(bidirectional=True),
+            max_shift=100, steps=5, verbose=False,
+        )
+    inside = centre <= 100
+    assert bool(ds["fit_converged"])
+    assert bool(ds["fit_used"]) is inside
+    assert ds["best_shift"].item() == (13 if inside else 100)
+    assert bool(ds["peak_at_edge"])
     assert ds["scores"].dtype == float
 
 
